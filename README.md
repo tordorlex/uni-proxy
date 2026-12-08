@@ -1,0 +1,438 @@
+# Universal Proxy (`upx`)
+
+一个基于 Rust 的通用代理网关：通过在请求路径前追加目标 URL 来代理 HTTP/HTTPS、SSE、文件流和 WebSocket，业务代码只需要修改 Base URL，无需配置系统代理。
+
+仓库只包含一个可执行文件 `upx`：
+
+- `upx serve`：网关服务端，负责协议转发、白名单/SSRF 安全控制、流量统计。
+- `upx status|reload|whitelist|traffic|init|config`：本地管理 CLI，通过 Unix Domain Socket 调用网关管理接口。
+
+配置唯一持久化在 `config.toml`，不依赖外部数据库或缓存服务。
+
+## 功能概览
+
+| 能力 | 实现 |
+| --- | --- |
+| HTTP / HTTPS 上游 | Hyper + hyper-util 连接池，支持任意常见 Method、Path/Query 原样透传、Header 透传 |
+| HTTP/1.1 / HTTP/2 | 客户端侧支持 h2c 与 TLS ALPN；上游 HTTPS 支持 ALPN 协商 HTTP/2 |
+| SSE / NDJSON / 大文件 | 全链路流式 Body，不缓冲完整请求/响应 |
+| WebSocket / WSS | HTTP/1.1 Upgrade 后 `copy_bidirectional` 原始字节隧道，不解析 Frame |
+| 目标白名单 | 精确域名、`*.` 子域通配、`host:port`、IPv4/IPv6；支持 CLI 热更新 |
+| SSRF 防护 | 拒绝内网/回环/链路本地/保留地址；DNS 解析后校验；连接使用校验后的 IP；TLS SNI 保留原域名 |
+| 流量统计 | 原子计数器 + 分钟聚合 + 后台批量写入 SQLite（WAL） |
+| 管理接口 | Unix Domain Socket 上的 HTTP JSON API，文件权限 `0600` |
+| 配置热更新 | TOML 原子写入 + ArcSwap；白名单/安全策略立即生效 |
+| 日志 | tracing，text/json 两种格式，默认不记录请求体、响应体和 API Key |
+
+## 快速开始
+
+### 1. 构建
+
+```bash
+cargo build --release
+# 产物：target/release/upx
+```
+
+### 2. 初始化配置
+
+```bash
+./target/release/upx init
+```
+
+会生成 `config.toml` 并创建 `./data/` 目录。默认管理 Socket 为 `/run/universal-proxy/admin.sock`；本地非 root 开发时建议改为：
+
+```toml
+[management]
+socket = "./data/admin.sock"
+```
+
+并放行本地测试目标：
+
+```toml
+[security]
+allow_private_network = true
+allowed_ports = [80, 443, 8080]
+
+[security.whitelist]
+enabled = true
+targets = ["127.0.0.1:8080"]
+```
+
+### 3. 校验并启动
+
+```bash
+./target/release/upx config validate
+./target/release/upx serve --config config.toml
+```
+
+### 4. 发起代理请求
+
+```bash
+# HTTP
+curl http://127.0.0.1:8080/http://httpbin.org/get
+
+# HTTPS（网关侧是否使用 TLS 取决于配置）
+curl http://127.0.0.1:8080/https://api.openai.com/v1/models \
+  -H "Authorization: Bearer $OPENAI_API_KEY"
+
+# WebSocket 客户端连接
+# ws://127.0.0.1:8080/ws://echo.websocket.events/ws
+```
+
+OpenAI SDK：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    api_key="sk-xxx",
+    base_url="http://127.0.0.1:8080/https://api.openai.com/v1",
+)
+```
+
+如果网关启用了原生 TLS：
+
+```python
+client = OpenAI(
+    api_key="sk-xxx",
+    base_url="https://proxy.example.com/https://api.openai.com/v1",
+)
+```
+
+## 网关侧 TLS（可选）
+
+设计稿的示例使用 `https://proxy.example.com`，但原始配置没有证书字段。本实现增加了可选的 `[server.tls]`：
+
+```toml
+[server]
+host = "0.0.0.0"
+port = 8443
+public_base_url = "https://proxy.example.com"
+
+[server.tls]
+cert = "/etc/universal-proxy/fullchain.pem"
+key = "/etc/universal-proxy/privkey.pem"
+```
+
+启用后网关直接终止客户端 TLS，并按 `proxy.http2` 配置 ALPN 协商 `h2`/`http/1.1`；WSS 也可以直接连接。
+
+不配置 `[server.tls]` 时，网关只监听明文 HTTP，预期由 Nginx/Caddy/云负载均衡终止 TLS。此时务必设置 `server.public_base_url`，否则重定向 `Location` 重写只能根据 `Host` 和 `X-Forwarded-Proto` 推导。
+
+## 路径规则
+
+| 客户端协议 | 目标路径前缀 | 示例 |
+| --- | --- | --- |
+| HTTP | `/http://` | `http://proxy/http://api.example.com/v1` |
+| HTTPS | `/https://` | `https://proxy/https://api.example.com/v1` |
+| SSE | `/https://` | `https://proxy/https://api.example.com/events` |
+| WS | `/ws://` | `ws://proxy/ws://api.example.com/ws` |
+| WSS | `/wss://` 或 TLS 下的 `/ws://` | `wss://proxy/ws://api.example.com/ws` |
+
+- Path、Query String、URL 百分号编码原样透传。
+- 目标 URL 中的 `#fragment` 不会发送到服务端，因此不接受。
+- 网关不解析业务 Body，也不为不同 API 厂商开发适配器。
+- 默认不自动跟随上游重定向；`redirect_policy = "rewrite"` 时会重写 `Location`，让客户端下一次请求继续经过网关。
+- 重定向目标不会在网关内被跟随，客户端重新请求时会再次经过白名单和 SSRF 校验。
+
+## 安全模型
+
+### 白名单
+
+```toml
+[security.whitelist]
+enabled = true
+targets = [
+    "api.openai.com",            # 精确域名，任意 allowed_ports 端口
+    "*.example.com",             # 子域名，不包含 example.com 本身
+    "example.com:8443",          # 精确域名 + 端口
+    "203.0.113.10",              # 精确 IP
+    "[2001:4860:4860::8888]:443" # IPv6 + 端口
+]
+```
+
+- 默认白名单模式，未匹配目标一律 `403 Forbidden`。
+- 主机名大小写不敏感，末尾 `.` 会被归一化。
+- `*.example.com` 匹配 `a.example.com`、`a.b.example.com`，不匹配根域名。
+- 目标端口必须同时在 `security.allowed_ports` 中。
+- `upx whitelist check` 只检查白名单和端口；真正发起请求时还会执行 DNS 解析后的 SSRF 检查。
+- 白名单不是客户端鉴权。公网部署建议在网关前增加客户端 IP ACL 或 Token 校验；本期未内置客户端 Token。
+
+### SSRF 与 DNS Rebinding
+
+默认 `allow_private_network = false`，以下地址会被拒绝：
+
+- IPv4：回环、RFC1918、链路本地、CGNAT、组播、保留段、文档段、受限广播等。
+- IPv6：回环、未指定、链路本地、ULA、组播、文档段，以及 NAT64/6to4/Teredo 等可嵌入 IPv4 的过渡机制。
+
+连接流程：
+
+1. 白名单与端口校验。
+2. 使用 Hickory Resolver 解析域名。
+3. 对每个解析结果做 IP 策略校验。
+4. 只连接通过校验的 IP（连接目标为 `SocketAddr`，不会再次解析域名），防止 DNS Rebinding。
+5. TLS 握手使用原始域名作为 SNI 和证书校验名，而不是解析后的 IP。
+
+`allow_private_network = true` 仅建议用于受信任的内网部署，它会显式放开私网/回环等限制。
+
+### 其它
+
+- 不记录 API Key、请求体、响应体；访问日志只记录 Method、目标 Host、状态码和耗时。
+- 清理逐跳 Header（`Connection`、`Keep-Alive`、`Transfer-Encoding`、`TE`、`Trailer`、`Upgrade` 等）以及 `Proxy-Connection`、`Proxy-Authorization`。
+- `Authorization`、`Cookie`、`Range` 等业务 Header 原样转发。
+- 管理接口只绑定 Unix Domain Socket，不对公网监听；Socket 文件权限为 `0600`。
+
+## 配置参考
+
+完整示例见 [`config.example.toml`](config.example.toml)。
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `server.host` | `0.0.0.0` | 监听地址 |
+| `server.port` | `8080` | 监听端口 |
+| `server.workers` | `2` | Tokio worker 数；`0` 使用运行时默认 |
+| `server.public_base_url` | 无 | 重写重定向时使用的公网 Origin |
+| `server.tls.cert/key` | 无 | 可选原生 TLS 证书/私钥 |
+| `management.socket` | `/run/universal-proxy/admin.sock` | 管理 Socket |
+| `proxy.http2` | `true` | 上游 TLS 是否协商 h2；也控制原生 TLS 的 ALPN |
+| `proxy.websocket` | `true` | 是否允许 WebSocket |
+| `proxy.max_connections` | `10000` | 客户端 TCP 连接上限 |
+| `proxy.redirect_policy` | `rewrite` | `rewrite` 或 `none` |
+| `security.allow_private_network` | `false` | SSRF 私网开关 |
+| `security.verify_upstream_tls` | `true` | 是否校验证书上链与主机名 |
+| `security.allowed_ports` | `[80, 443]` | 允许连接的目标端口 |
+| `security.whitelist.enabled` | `true` | 是否启用白名单 |
+| `timeouts.connect_secs` | `10` | DNS + TCP + TLS 总超时 |
+| `timeouts.response_header_secs` | `120` | 等待上游响应头超时 |
+| `timeouts.body_idle_secs` | `120` | 普通响应 Body 帧间空闲超时 |
+| `timeouts.sse_idle_secs` | `300` | SSE 响应帧间空闲超时 |
+| `timeouts.websocket_idle_secs` | `3600` | WS 双向空闲超时 |
+| `connection_pool.max_idle_per_host` | `32` | 每个上游主机的空闲连接数 |
+| `connection_pool.idle_timeout_secs` | `90` | 空闲连接回收时间 |
+| `connection_pool.max_upstream_hosts` | `1024` | 兼容字段；hyper-util 连接池暂不强制该全局上限 |
+| `traffic.enabled` | `true` | 是否持久化流量 |
+| `traffic.database` | `./data/traffic.db` | SQLite 文件 |
+| `traffic.flush_interval_secs` | `5` | 内存计数批量落盘周期 |
+| `traffic.retention_days` | `90` | 数据保留天数 |
+| `logging.level` | `info` | `trace/debug/info/warn/error/off`；可被 `RUST_LOG` 覆盖 |
+| `logging.format` | `text` | `text` 或 `json` |
+
+相对路径（`traffic.database`、`management.socket`、TLS 证书）都相对于 **配置文件所在目录** 解析。
+
+## CLI
+
+```bash
+upx init [--path config.toml] [--force]
+upx serve --config config.toml
+upx status [--config config.toml] [--socket /path/admin.sock]
+upx reload
+upx config validate
+
+upx whitelist list
+upx whitelist add api.openai.com
+upx whitelist add "*.example.com"
+upx whitelist remove api.openai.com
+upx whitelist check api.openai.com [--port 443]
+
+upx traffic --period today --group-by target
+upx traffic --period 1h
+upx traffic --period 7d
+upx traffic --period month --group-by protocol
+upx traffic --period all --target api.openai.com
+upx traffic --format json
+upx traffic --watch
+```
+
+`--config` 和 `--socket` 是全局参数，可以放在子命令前或后。
+
+### 流量查询
+
+```text
+TOTAL TRAFFIC   2.48 GB
+REQUESTS        12,846
+UPLOAD          256 MB
+DOWNLOAD        2.23 GB
+
+┌───────────────────┬────────┬─────────┬───────┐
+│ TARGET            ┆ UP     ┆ DOWN    ┆ REQ   │
+╞═══════════════════╪════════╪═════════╪═══════╡
+│ api.openai.com    ┆ 128 MB ┆ 1.52 GB ┆ 8,420 │
+└───────────────────┴────────┴─────────┴───────┘
+
+Period: today
+```
+
+`--watch` 每秒刷新上传/下载速率、活跃连接数、HTTP/SSE/WebSocket 连接数、每秒请求数和今日累计流量，按 `Ctrl+C` 退出。
+
+## 管理 API
+
+Socket 默认：
+
+```text
+/run/universal-proxy/admin.sock
+```
+
+| Method | Endpoint | 功能 |
+| --- | --- | --- |
+| `GET` | `/status` | 运行状态、连接数、白名单数量 |
+| `POST` | `/reload` | 重新读取配置文件 |
+| `GET` | `/whitelist` | 白名单列表 |
+| `POST` | `/whitelist` | 添加白名单，Body `{"target":"..."}` |
+| `DELETE` | `/whitelist` | 删除白名单，Body `{"target":"..."}` |
+| `POST` | `/whitelist/check` | 检查目标，Body `{"target":"...","port":443}` |
+| `GET` | `/traffic` | 历史聚合，查询参数 `period`、`group_by`、`target` |
+| `GET` | `/traffic/live` | 实时计数与连接 gauge |
+
+可直接用 `curl --unix-socket` 调试：
+
+```bash
+curl --unix-socket /run/universal-proxy/admin.sock http://localhost/status
+curl --unix-socket /run/universal-proxy/admin.sock \
+  -X POST http://localhost/whitelist \
+  -H 'Content-Type: application/json' \
+  -d '{"target":"api.openai.com"}'
+```
+
+CLI 不直接修改数据库或运行中的配置，所有修改都通过管理接口完成，避免并发写冲突。
+
+## 配置热更新
+
+- `upx whitelist add/remove`：读取磁盘配置 → 校验 → 临时文件 + `fsync` + 原子 `rename` → ArcSwap 更新内存策略。新请求立即生效。
+- `upx reload`：手动修改 `config.toml` 后重新加载。
+- 白名单删除不会强制断开已经建立的长连接；新请求立即拒绝。
+- 配置写入使用临时文件加原子重命名，避免写一半损坏文件。
+- 通过 CLI 修改会重新序列化 TOML，**原有注释和排版会丢失**；需要保留注释时请手工编辑后执行 `upx reload`。
+
+即时生效：白名单、`allowed_ports`、`allow_private_network`、`verify_upstream_tls`、请求/空闲超时、重定向策略、`proxy.http2`（仅影响新上游 TLS 连接）。
+
+需要重启：监听地址/端口、原生 TLS 证书、worker 数、管理 Socket、`max_connections`、连接池参数、流量数据库路径和保留天数、日志级别/格式、`traffic.flush_interval_secs`。
+
+## 流量统计
+
+统计维度：
+
+- Upload Bytes：客户端发往上游的应用层 Body 字节数。
+- Download Bytes：上游发往客户端的应用层 Body 字节数。
+- Total Bytes、Requests、活跃连接数、Target、Protocol、Timestamp。
+- WebSocket 统计隧道中双向传输的原始字节数（含 Frame 头）。
+- 不统计 TCP/TLS 协议开销，因此与云厂商计费流量可能不同。
+
+机制：
+
+- 请求路径上只做原子计数，不写数据库。
+- 每 `flush_interval_secs` 秒批量 UPSERT 到 `traffic_usage`。
+- 按分钟聚合，主键 `(bucket_start, target, protocol)`。
+- SQLite 开启 WAL；正常退出时强制刷新。
+- 异常退出最多丢失一个刷新周期。
+- 查询前会主动 flush 未落盘计数。
+- 默认保留 90 天，启动时和每 24 小时清理过期数据。
+
+SSE 的协议归类：请求带 `Accept: text/event-stream` 时计入 `sse`，否则计入 `http`。WebSocket 固定计入 `websocket`。
+
+## 部署示例（systemd）
+
+```ini
+[Unit]
+Description=Universal Proxy
+After=network-online.target
+
+[Service]
+User=universal-proxy
+Group=universal-proxy
+ExecStart=/opt/universal-proxy/upx serve --config /opt/universal-proxy/config.toml
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65535
+RuntimeDirectory=universal-proxy
+RuntimeDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/universal-proxy /run/universal-proxy
+
+[Install]
+WantedBy=multi-user.target
+```
+
+运行用户需要：
+
+- 可写 `/opt/universal-proxy/config.toml`（CLI 修改白名单时）。
+- 可写 `/opt/universal-proxy/data/`。
+- 可写管理 Socket 所在目录（默认 `/run/universal-proxy`，systemd 的 `RuntimeDirectory` 会创建）。
+- 读取 TLS 证书和私钥的权限。
+
+`LimitNOFILE` 对 5000+ 并发长连接很重要。
+
+## 测试
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+集成测试覆盖：
+
+- HTTP Method/Path/Query/编码/Header/Body 透传、Host 重写、逐跳 Header 清理。
+- 重定向 `Location` 重写。
+- HTTP/2 h2c 入站请求。
+- SSE 首帧在流结束前到达（证明未整体缓冲）。
+- WebSocket 8192 字节任意二进制双向回显（证明不解析 Frame）。
+- 上游 HTTPS（自签名证书校验失败/关闭校验成功）。
+- 上游 TLS ALPN 协商 HTTP/2。
+- 原生 TLS 监听、客户端 HTTP/2 ALPN、WSS 原始字节隧道。
+- 白名单拒绝、端口限制、SSRF 私网拒绝。
+- 白名单增删持久化与热更新、手工 `reload`。
+- 流量统计、实时指标、关闭时落盘。
+
+## 项目结构
+
+```text
+src/
+├── main.rs                 # 单二进制入口：serve 与 CLI 分发
+├── lib.rs
+├── config.rs               # TOML 配置、校验、原子写入、ArcSwap
+├── error.rs
+├── gateway/
+│   ├── server.rs           # TCP/TLS 监听、连接限制、优雅关闭
+│   ├── http.rs             # HTTP/SSE 流式转发
+│   ├── websocket.rs        # Upgrade + 双向字节隧道
+│   ├── connector.rs        # DNS 校验、IP 固定、rustls 上游连接
+│   ├── headers.rs          # 逐跳 Header、Host、Location
+│   └── target.rs           # 路径前缀目标 URL 解析
+├── security/
+│   ├── whitelist.rs
+│   └── ssrf.rs
+├── traffic/
+│   ├── counter.rs          # 原子计数、活跃 gauge
+│   ├── stream.rs           # 计数 Body / IO、空闲超时
+│   └── storage.rs          # SQLite 聚合
+├── management/
+│   ├── mod.rs              # 管理 API
+│   └── server.rs           # Unix Socket HTTP 服务
+└── cli/
+    ├── client.rs
+    ├── status.rs
+    ├── whitelist.rs
+    └── traffic.rs
+```
+
+## 实现说明
+
+- 为满足「DNS 解析后校验、只用校验后的 IP 建连、TLS 仍使用原域名 SNI」这三个要求，上游连接没有直接使用 `hyper-rustls` 的默认 connector，而是实现了 `hyper-util` 自定义 connector + `tokio-rustls`；协议栈和连接池仍为 Hyper/hyper-util。
+- 原生 TLS 监听是可选的，不配置时由反向代理终止 TLS；管理面始终只走 Unix Socket。
+- 仓库已在 macOS arm64 上完成编译、Clippy、格式检查和完整测试；CI 配置了 Ubuntu 构建/测试，但本机未做 Linux 交叉编译。
+
+## 已知限制
+
+- 一期不实现 HTTP/3、gRPC、原生 TCP/UDP 隧道。
+- 不内置客户端鉴权 Token；公网部署请配合前置 ACL/鉴权。
+- WebSocket Upgrade 仅支持 HTTP/1.1（与设计稿一致），WSS 在原生 TLS 或反向代理后可用。
+- `connection_pool.max_upstream_hosts` 是兼容字段，hyper-util 连接池未提供全局主机数上限，因此暂未强制。
+- Body 空闲超时作用于响应流；请求上传未额外设置独立空闲计时。
+- 活跃连接数指正在代理的请求/流数量：普通 HTTP 在响应完成后释放，SSE/WS 持续到流结束。
+- `upx traffic --watch` 固定展示今日累计流量，忽略 `--period/--group-by/--target`。
+- 性能目标（30 MB 空闲内存、5000 长连接、P95 ≤ 2 ms）需要在实际 Linux 环境压测，本仓库尚未给出基准数据。
+
+## License
+
+MIT

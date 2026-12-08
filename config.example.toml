@@ -1,0 +1,63 @@
+# Universal Proxy configuration.
+# This file is the single source of truth for gateway configuration.
+
+[server]
+host = "0.0.0.0"
+port = 8080
+# 0 lets Tokio choose the default number of worker threads.
+workers = 2
+# Optional public origin used when rewriting redirect Location headers.
+# When omitted, the request Host and X-Forwarded-Proto are used.
+# public_base_url = "https://proxy.example.com"
+
+# Optional native TLS listener. If omitted, terminate TLS in a reverse proxy.
+# [server.tls]
+# cert = "/etc/universal-proxy/fullchain.pem"
+# key = "/etc/universal-proxy/privkey.pem"
+
+[management]
+socket = "/run/universal-proxy/admin.sock"
+
+[proxy]
+http2 = true
+websocket = true
+max_connections = 10000
+# "rewrite" rewrites absolute Location headers so clients stay behind the
+# proxy; "none" passes redirects through untouched.
+redirect_policy = "rewrite"
+
+[security]
+allow_private_network = false
+verify_upstream_tls = true
+allowed_ports = [80, 443]
+
+[security.whitelist]
+enabled = true
+targets = [
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "*.example.com",
+]
+
+[timeouts]
+connect_secs = 10
+response_header_secs = 120
+body_idle_secs = 120
+sse_idle_secs = 300
+websocket_idle_secs = 3600
+
+[connection_pool]
+max_idle_per_host = 32
+idle_timeout_secs = 90
+max_upstream_hosts = 1024
+
+[traffic]
+enabled = true
+database = "./data/traffic.db"
+flush_interval_secs = 5
+retention_days = 90
+
+[logging]
+level = "info"
+format = "text"

@@ -1,0 +1,596 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
+
+use crate::security::whitelist::Whitelist;
+
+/// Embedded config template used by `upx init`.
+pub const CONFIG_TEMPLATE: &str = include_str!("../config.example.toml");
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub server: ServerConfig,
+    pub management: ManagementConfig,
+    pub proxy: ProxyConfig,
+    pub security: SecurityConfig,
+    pub timeouts: TimeoutConfig,
+    pub connection_pool: ConnectionPoolConfig,
+    pub traffic: TrafficConfig,
+    pub logging: LoggingConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub workers: usize,
+    /// Optional public origin, e.g. `https://proxy.example.com`. Used when
+    /// rewriting absolute redirect `Location` headers. Never includes a path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_base_url: Option<String>,
+    /// Optional native TLS listener. When omitted the gateway expects a
+    /// reverse proxy to terminate TLS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<ServerTlsConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerTlsConfig {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "0.0.0.0".to_string(),
+            port: 8080,
+            workers: 2,
+            public_base_url: None,
+            tls: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ManagementConfig {
+    pub socket: PathBuf,
+}
+
+impl Default for ManagementConfig {
+    fn default() -> Self {
+        Self {
+            socket: PathBuf::from("/run/universal-proxy/admin.sock"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub http2: bool,
+    pub websocket: bool,
+    pub max_connections: usize,
+    pub redirect_policy: RedirectPolicy,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            http2: true,
+            websocket: true,
+            max_connections: 10_000,
+            redirect_policy: RedirectPolicy::Rewrite,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedirectPolicy {
+    /// Rewrite Location headers so the client's next request stays on the
+    /// gateway. Redirect targets are validated when they are requested.
+    #[default]
+    Rewrite,
+    /// Pass the origin response through untouched.
+    None,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    pub allow_private_network: bool,
+    pub verify_upstream_tls: bool,
+    pub allowed_ports: Vec<u16>,
+    pub whitelist: WhitelistConfig,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            allow_private_network: false,
+            verify_upstream_tls: true,
+            allowed_ports: vec![80, 443],
+            whitelist: WhitelistConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhitelistConfig {
+    pub enabled: bool,
+    pub targets: Vec<String>,
+}
+
+impl Default for WhitelistConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            targets: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimeoutConfig {
+    pub connect_secs: u64,
+    pub response_header_secs: u64,
+    pub body_idle_secs: u64,
+    pub sse_idle_secs: u64,
+    pub websocket_idle_secs: u64,
+}
+
+impl Default for TimeoutConfig {
+    fn default() -> Self {
+        Self {
+            connect_secs: 10,
+            response_header_secs: 120,
+            body_idle_secs: 120,
+            sse_idle_secs: 300,
+            websocket_idle_secs: 3600,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionPoolConfig {
+    pub max_idle_per_host: usize,
+    pub idle_timeout_secs: u64,
+    pub max_upstream_hosts: usize,
+}
+
+impl Default for ConnectionPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_idle_per_host: 32,
+            idle_timeout_secs: 90,
+            max_upstream_hosts: 1024,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrafficConfig {
+    pub enabled: bool,
+    pub database: PathBuf,
+    pub flush_interval_secs: u64,
+    pub retention_days: u64,
+}
+
+impl Default for TrafficConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            database: PathBuf::from("./data/traffic.db"),
+            flush_interval_secs: 5,
+            retention_days: 90,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    pub level: String,
+    pub format: LogFormat,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_string(),
+            format: LogFormat::Text,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        let config: Config = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse config file {}", path.display()))?;
+        config
+            .validate()
+            .with_context(|| format!("invalid config file {}", path.display()))?;
+        Ok(config)
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        let config: Config = toml::from_str(raw).context("failed to parse TOML configuration")?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn to_toml(&self) -> Result<String> {
+        let mut text = toml::to_string_pretty(self).context("failed to serialize configuration")?;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        Ok(text)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.server.host.trim().is_empty() {
+            bail!("server.host must not be empty");
+        }
+        if self.server.port == 0 {
+            bail!("server.port must be between 1 and 65535");
+        }
+        if self.server.workers > 1024 {
+            bail!("server.workers must be 1024 or less");
+        }
+        if let Some(base) = &self.server.public_base_url {
+            validate_public_base_url(base)?;
+        }
+        if let Some(tls) = &self.server.tls {
+            if tls.cert.as_os_str().is_empty() || tls.key.as_os_str().is_empty() {
+                bail!("server.tls.cert and server.tls.key must not be empty");
+            }
+        }
+
+        if self.management.socket.as_os_str().is_empty() {
+            bail!("management.socket must not be empty");
+        }
+
+        if self.proxy.max_connections == 0 {
+            bail!("proxy.max_connections must be greater than zero");
+        }
+        if self.security.allowed_ports.is_empty() {
+            bail!("security.allowed_ports must contain at least one port");
+        }
+        if self.security.allowed_ports.contains(&0) {
+            bail!("security.allowed_ports must not contain port 0");
+        }
+        Whitelist::new(
+            self.security.whitelist.enabled,
+            &self.security.whitelist.targets,
+        )
+        .context("security.whitelist.targets contains an invalid rule")?;
+
+        if self.timeouts.connect_secs == 0 {
+            bail!("timeouts.connect_secs must be greater than zero");
+        }
+        if self.timeouts.response_header_secs == 0 {
+            bail!("timeouts.response_header_secs must be greater than zero");
+        }
+        if self.timeouts.body_idle_secs == 0 {
+            bail!("timeouts.body_idle_secs must be greater than zero");
+        }
+        if self.timeouts.sse_idle_secs == 0 {
+            bail!("timeouts.sse_idle_secs must be greater than zero");
+        }
+        if self.timeouts.websocket_idle_secs == 0 {
+            bail!("timeouts.websocket_idle_secs must be greater than zero");
+        }
+
+        if self.connection_pool.max_idle_per_host == 0 {
+            bail!("connection_pool.max_idle_per_host must be greater than zero");
+        }
+        if self.connection_pool.idle_timeout_secs == 0 {
+            bail!("connection_pool.idle_timeout_secs must be greater than zero");
+        }
+        if self.connection_pool.max_upstream_hosts == 0 {
+            bail!("connection_pool.max_upstream_hosts must be greater than zero");
+        }
+
+        if self.traffic.database.as_os_str().is_empty() {
+            bail!("traffic.database must not be empty");
+        }
+        if self.traffic.flush_interval_secs == 0 || self.traffic.flush_interval_secs > 86_400 {
+            bail!("traffic.flush_interval_secs must be between 1 and 86400");
+        }
+        if self.traffic.retention_days == 0 {
+            bail!("traffic.retention_days must be greater than zero");
+        }
+
+        match self.logging.level.to_ascii_lowercase().as_str() {
+            "trace" | "debug" | "info" | "warn" | "error" | "off" => {}
+            other => {
+                bail!("logging.level must be one of trace/debug/info/warn/error/off, got {other}")
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Resolve a path from the config file relative to the config's directory.
+    pub fn resolve_from_config(&self, config_path: &Path, value: &Path) -> PathBuf {
+        let joined = if value.is_absolute() {
+            value.to_path_buf()
+        } else {
+            config_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join(value)
+        };
+        normalize_path(&joined)
+    }
+
+    pub fn database_path(&self, config_path: &Path) -> PathBuf {
+        self.resolve_from_config(config_path, &self.traffic.database)
+    }
+
+    pub fn socket_path(&self, config_path: &Path) -> PathBuf {
+        self.resolve_from_config(config_path, &self.management.socket)
+    }
+
+    pub fn tls_paths(&self, config_path: &Path) -> Option<(PathBuf, PathBuf)> {
+        self.server.tls.as_ref().map(|tls| {
+            (
+                self.resolve_from_config(config_path, &tls.cert),
+                self.resolve_from_config(config_path, &tls.key),
+            )
+        })
+    }
+
+    /// Public base URL configured by the operator, without a trailing slash.
+    pub fn public_base_url(&self) -> Option<&str> {
+        self.server
+            .public_base_url
+            .as_deref()
+            .map(|value| value.trim_end_matches('/'))
+    }
+
+    pub fn logging_level(&self) -> &str {
+        &self.logging.level
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        if component != std::path::Component::CurDir {
+            out.push(component.as_os_str());
+        }
+    }
+    out
+}
+
+fn validate_public_base_url(value: &str) -> Result<()> {
+    let uri: http::Uri = value
+        .parse()
+        .with_context(|| format!("server.public_base_url is not a valid URL: {value}"))?;
+    match uri.scheme_str() {
+        Some("http") | Some("https") => {}
+        _ => bail!("server.public_base_url must use http or https"),
+    }
+    if uri.authority().is_none() {
+        bail!("server.public_base_url must include a host");
+    }
+    if !matches!(uri.path(), "" | "/") {
+        bail!("server.public_base_url must not include a path");
+    }
+    Ok(())
+}
+
+/// Hot-swappable configuration holder. Request handlers read a snapshot with
+/// a single atomic load; reloads replace the whole snapshot.
+#[derive(Debug)]
+pub struct ConfigStore {
+    path: PathBuf,
+    current: ArcSwap<Config>,
+}
+
+impl ConfigStore {
+    pub fn new(path: PathBuf, config: Config) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            path,
+            current: ArcSwap::from_pointee(config),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn current(&self) -> std::sync::Arc<Config> {
+        self.current.load_full()
+    }
+
+    pub fn replace(&self, config: Config) -> std::sync::Arc<Config> {
+        self.current.swap(std::sync::Arc::new(config))
+    }
+}
+
+/// Atomically replace a config file in the same directory.
+///
+/// A temporary file is written and fsynced, then renamed over the target. This
+/// avoids a truncated config if the process dies mid-write.
+pub fn save_atomic(path: &Path, config: &Config) -> Result<()> {
+    let text = config.to_toml()?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+    }
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{nanos}"));
+
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create {}", tmp_path.display()))?;
+        file.write_all(text.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to fsync {}", tmp_path.display()))?;
+
+        // Keep the original file mode when replacing an existing config.
+        if let Ok(metadata) = fs::metadata(path) {
+            let _ = fs::set_permissions(&tmp_path, metadata.permissions());
+        }
+
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "failed to replace {} with {}",
+                path.display(),
+                tmp_path.display()
+            )
+        })?;
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir) = fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+/// Initialize a config file and its data directory.
+pub fn init_config(path: &Path, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        bail!(
+            "{} already exists; pass --force to overwrite it",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+    }
+
+    let config = Config::parse(CONFIG_TEMPLATE).context("embedded config template is invalid")?;
+    if force && path.exists() {
+        save_atomic(path, &config)?;
+    } else {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| format!("failed to create {}", path.display()))?;
+        file.write_all(CONFIG_TEMPLATE.as_bytes())
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        file.sync_all()?;
+    }
+
+    let database = config.database_path(path);
+    if let Some(parent) = database
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create data directory {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_parses_and_validates() {
+        let config = Config::parse(CONFIG_TEMPLATE).unwrap();
+        assert_eq!(config.server.port, 8080);
+        assert_eq!(config.security.whitelist.targets.len(), 4);
+        assert_eq!(config.traffic.database, PathBuf::from("./data/traffic.db"));
+    }
+
+    #[test]
+    fn round_trip() {
+        let config = Config::parse(CONFIG_TEMPLATE).unwrap();
+        let text = config.to_toml().unwrap();
+        let parsed = Config::parse(&text).unwrap();
+        assert_eq!(parsed.to_toml().unwrap(), text);
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        let mut config = Config::default();
+        config.security.allowed_ports.clear();
+        assert!(config.validate().is_err());
+
+        let mut config = Config::default();
+        config.security.whitelist.targets = vec!["https://example.com".into()];
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn tls_paths_are_relative_to_config() {
+        let mut config = Config::default();
+        config.server.tls = Some(ServerTlsConfig {
+            cert: PathBuf::from("./certs/cert.pem"),
+            key: PathBuf::from("./certs/key.pem"),
+        });
+        let (cert, key) = config
+            .tls_paths(Path::new("/etc/universal-proxy/config.toml"))
+            .unwrap();
+        assert_eq!(cert, PathBuf::from("/etc/universal-proxy/certs/cert.pem"));
+        assert_eq!(key, PathBuf::from("/etc/universal-proxy/certs/key.pem"));
+    }
+
+    #[test]
+    fn atomic_save_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = Config::default();
+        config.security.whitelist.targets = vec!["api.example.com".into()];
+        save_atomic(&path, &config).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.security.whitelist.targets, vec!["api.example.com"]);
+    }
+}
