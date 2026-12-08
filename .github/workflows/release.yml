@@ -182,10 +182,17 @@ jobs:
           )
           for asset in "${expected[@]}"; do
             [ -f "dist/$asset" ] || { echo "::error::missing $asset"; exit 1; }
-            tar -tzf "dist/$asset" | grep -qx 'upx/upx' || {
+            # Capture the full listing first. Piping `tar -tzf ... | grep -q`
+            # can make tar fail with `stdout: write error` when grep exits
+            # early, which under `set -o pipefail` looks like a bad archive.
+            if ! listing="$(tar -tzf "dist/$asset")"; then
+              echo "::error::failed to read $asset"
+              exit 1
+            fi
+            if ! grep -qx 'upx/upx' <<< "$listing"; then
               echo "::error::$asset does not contain upx/upx"
               exit 1
-            }
+            fi
           done
           (cd dist && sha256sum "${expected[@]}" > checksums.txt)
           cat dist/checksums.txt

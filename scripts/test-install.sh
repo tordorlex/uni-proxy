@@ -108,10 +108,10 @@ INSTALL_ARGS=(
 
 echo "==> dry run"
 DRY_OUTPUT="$("$ROOT/install.sh" "${INSTALL_ARGS[@]}" --dry-run)"
-printf '%s\n' "$DRY_OUTPUT" | grep -q "$ASSET" || fail "dry run did not mention $ASSET"
-printf '%s\n' "$DRY_OUTPUT" | grep -q "$INSTALL/bin" || fail "dry run did not mention the install directory"
+grep -q "$ASSET" <<< "$DRY_OUTPUT" || fail "dry run did not mention $ASSET"
+grep -q "$INSTALL/bin" <<< "$DRY_OUTPUT" || fail "dry run did not mention the install directory"
 VERSION_DRY="$("$ROOT/install.sh" "${INSTALL_ARGS[@]}" --version v9.9.9 --dry-run)"
-printf '%s\n' "$VERSION_DRY" | grep -q '/download/v9.9.9/' || fail "versioned dry run used the wrong URL"
+grep -q '/download/v9.9.9/' <<< "$VERSION_DRY" || fail "versioned dry run used the wrong URL"
 
 echo "==> fresh install"
 "$ROOT/install.sh" "${INSTALL_ARGS[@]}"

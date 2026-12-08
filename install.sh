@@ -193,7 +193,7 @@ else
         v[0-9]*) ;;
         *) die "invalid version tag: $VERSION (expected vMAJOR.MINOR.PATCH)" ;;
     esac
-    if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$'; then
+    if ! grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$' <<< "$TAG"; then
         die "invalid version tag: $VERSION (expected vMAJOR.MINOR.PATCH)"
     fi
 fi
@@ -368,7 +368,7 @@ fi
 # to write outside the staging directory. Reject absolute/traversal paths and
 # links, then extract only the three members this installer consumes.
 ARCHIVE_LIST="$(tar -tzf "${TMP_DIR}/${ASSET}")" || die "failed to list ${ASSET}"
-if printf '%s\n' "$ARCHIVE_LIST" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+if grep -Eq '(^/|(^|/)\.\.(/|$))' <<< "$ARCHIVE_LIST"; then
     die "archive contains an unsafe path"
 fi
 if tar -tvzf "${TMP_DIR}/${ASSET}" | \

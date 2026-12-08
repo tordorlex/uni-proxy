@@ -83,7 +83,7 @@ case "$ASSET" in
         (cd "$STAGING" && zip -X -q -r "$OUTPUT" upx)
         ;;
     *.tar.gz)
-        if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+        if tar --version 2>/dev/null | grep 'GNU tar' >/dev/null; then
             tar --sort=name --mtime='@1577836800' --owner=0 --group=0 \
                 --numeric-owner -czf "$OUTPUT" -C "$STAGING" upx
         else
