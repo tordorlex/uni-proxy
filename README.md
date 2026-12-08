@@ -536,6 +536,7 @@ cargo build --release --target aarch64-apple-darwin
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
+shellcheck install.sh scripts/*.sh # 与 CI 的 Lint installers 一致
 ./scripts/test-install.sh          # 安装脚本端到端测试（本地 HTTP 分发源）
 ```
 

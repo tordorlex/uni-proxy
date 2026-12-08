@@ -75,7 +75,7 @@ Examples:
   curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | bash
   curl -fsSL ... | bash -s -- --version v1.0.0
 
-After installing, start the gateway in the background with `upx start`.
+After installing, start the gateway in the background with "upx start".
 EOF
 }
 
@@ -467,7 +467,7 @@ fi
 
 if ! [ -f "$LEGACY_UNIT" ] \
     && "$TARGET" status --config "${CONFIG_DIR}/config.toml" >/dev/null 2>&1; then
-    warn "a gateway is already running; run \`${TARGET} restart --config ${CONFIG_DIR}/config.toml\` to load v${NEW_VERSION}"
+    warn "a gateway is already running; run \"${TARGET} restart --config ${CONFIG_DIR}/config.toml\" to load v${NEW_VERSION}"
 fi
 
 ok "upx v${NEW_VERSION} installed"
@@ -482,5 +482,5 @@ printf '\n  Start:  %s start --config %s/config.toml\n' "$TARGET" "$CONFIG_DIR"
 printf '  Status: %s status --config %s/config.toml\n' "$TARGET" "$CONFIG_DIR"
 printf '  Stop:   %s stop --config %s/config.toml\n' "$TARGET" "$CONFIG_DIR"
 if [ "$IS_ROOT" -eq 1 ]; then
-    printf '\n  Note: run `upx start` as the account that should own the gateway process.\n'
+    printf '\n  Note: run "upx start" as the account that should own the gateway process.\n'
 fi
