@@ -33,7 +33,8 @@ impl AdminClient {
     ) -> Result<T> {
         let stream = UnixStream::connect(&self.socket).await.with_context(|| {
             format!(
-                "cannot connect to gateway management socket {}; is `upx serve` running?",
+                "cannot connect to gateway management socket {}; start the gateway with \
+                 `upx start`, or point the CLI at the gateway config with `--config`",
                 self.socket.display()
             )
         })?;
@@ -123,6 +124,41 @@ pub fn resolve_socket(config_path: &Path, socket: Option<&Path>) -> Result<PathB
     }
     let config = Config::load(config_path)?;
     Ok(config.socket_path(config_path))
+}
+
+/// Fetch `/status` over the management socket with a blocking client.
+///
+/// Used by process lifecycle commands, which run outside the async runtime.
+#[cfg(unix)]
+pub fn fetch_status(socket: &Path) -> Result<crate::management::StatusResponse> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let mut stream = UnixStream::connect(socket)
+        .with_context(|| format!("cannot connect to {}", socket.display()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream
+        .write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .context("failed to send management request")?;
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .context("failed to read management response")?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .context("malformed management response")?;
+    let status_line = headers.lines().next().unwrap_or_default();
+    if !status_line.contains(" 200 ") {
+        bail!("management API returned {status_line}");
+    }
+    serde_json::from_str(body.trim()).context("invalid management status JSON")
+}
+
+#[cfg(not(unix))]
+pub fn fetch_status(_socket: &Path) -> Result<crate::management::StatusResponse> {
+    bail!("gateway management requires Unix domain sockets")
 }
 
 pub fn encode_query(value: &str) -> String {

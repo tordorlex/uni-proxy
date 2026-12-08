@@ -1,4 +1,5 @@
 pub mod client;
+pub mod daemon;
 pub mod lifecycle;
 pub mod status;
 pub mod traffic;
@@ -36,8 +37,14 @@ pub struct Cli {
 pub enum Command {
     /// Create a default config.toml.
     Init(InitArgs),
-    /// Run the gateway.
+    /// Run the gateway in the foreground.
     Serve,
+    /// Start the gateway as a detached background process.
+    Start,
+    /// Stop the background gateway process.
+    Stop,
+    /// Restart the background gateway process.
+    Restart,
     /// Show gateway status.
     Status,
     /// Reload config.toml.
@@ -56,8 +63,6 @@ pub enum Command {
     Rollback(lifecycle::RollbackArgs),
     /// Stop and remove an installed release.
     Uninstall(lifecycle::UninstallArgs),
-    /// Control the systemd service.
-    Service(lifecycle::ServiceArgs),
 }
 
 #[derive(Debug, Args)]
@@ -117,6 +122,20 @@ pub async fn run(cli: Cli) -> Result<()> {
             ConfigCommand::Validate => validate(&config),
         },
         Command::Serve => bail!("`upx serve` must be run by the main entry point"),
+        Command::Start => {
+            reject_socket(socket.as_deref(), "start")?;
+            daemon::start(&config)?;
+            Ok(())
+        }
+        Command::Stop => {
+            reject_socket(socket.as_deref(), "stop")?;
+            daemon::stop(&config)
+        }
+        Command::Restart => {
+            reject_socket(socket.as_deref(), "restart")?;
+            daemon::restart(&config)?;
+            Ok(())
+        }
         Command::Version => {
             println!("upx {}", crate::VERSION);
             Ok(())
@@ -149,10 +168,15 @@ pub async fn run(cli: Cli) -> Result<()> {
             let client = client(&config, socket.as_deref())?;
             traffic::run(&client, args).await
         }
-        Command::Update(args) => lifecycle::update(&config, socket.as_deref(), args),
-        Command::Rollback(args) => lifecycle::rollback(&config, socket.as_deref(), args),
+        Command::Update(args) => {
+            reject_socket(socket.as_deref(), "update")?;
+            lifecycle::update(&config, args)
+        }
+        Command::Rollback(args) => {
+            reject_socket(socket.as_deref(), "rollback")?;
+            lifecycle::rollback(&config, args)
+        }
         Command::Uninstall(args) => lifecycle::uninstall(&config, args),
-        Command::Service(args) => lifecycle::service(args),
     }
 }
 
@@ -181,6 +205,18 @@ pub fn resolve_config_path(config: Option<PathBuf>) -> PathBuf {
     local
 }
 
+/// Commands that manage the gateway process take the socket from the config
+/// file, so a `--socket` override would silently point at the wrong gateway.
+fn reject_socket(socket: Option<&Path>, command: &str) -> Result<()> {
+    if socket.is_some() {
+        bail!(
+            "`upx {command}` uses the management socket from the config file; \
+             drop --socket and pass --config instead"
+        );
+    }
+    Ok(())
+}
+
 fn client(config_path: &Path, socket: Option<&Path>) -> Result<AdminClient> {
     Ok(AdminClient::new(resolve_socket(config_path, socket)?))
 }
@@ -196,7 +232,14 @@ fn init(config_path: &Path, args: InitArgs) -> Result<()> {
         "  2. Run `upx config validate --config {}`.",
         path.display()
     );
-    println!("  3. Run `upx serve --config {}`.", path.display());
+    println!(
+        "  3. Start the gateway in the background with `upx start --config {}`,",
+        path.display()
+    );
+    println!(
+        "     or in the foreground with `upx serve --config {}`.",
+        path.display()
+    );
     Ok(())
 }
 

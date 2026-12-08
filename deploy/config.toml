@@ -1,12 +1,12 @@
 # Universal Proxy configuration installed by install.sh.
 #
 # This is the single source of truth for gateway configuration. Edit it and
-# run `systemctl restart universal-proxy` (or `upx reload` for hot-reloadable
-# settings). `upx update` and `upx uninstall` never overwrite this file.
+# run `upx restart` (or `upx reload` for hot-reloadable settings). `upx update`
+# and `upx uninstall` never overwrite this file.
 
 [server]
 host = "0.0.0.0"
-port = 8080
+port = 18080
 # 0 lets Tokio choose the default number of worker threads.
 workers = 0
 # Set this when the gateway is behind a TLS-terminating reverse proxy.
@@ -18,9 +18,9 @@ workers = 0
 # key = "/etc/universal-proxy/privkey.pem"
 
 [management]
-# Unix domain socket for the management API. The systemd unit creates
-# /run/universal-proxy through RuntimeDirectory; user installs use their data
-# directory instead (install.sh rewrites this value).
+# Unix domain socket for the management API. The gateway creates the parent
+# directory itself; user installs keep the socket in their data directory
+# instead (install.sh rewrites this value).
 socket = "/run/universal-proxy/admin.sock"
 
 [proxy]

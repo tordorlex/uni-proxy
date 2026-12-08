@@ -51,7 +51,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             host: "0.0.0.0".to_string(),
-            port: 8080,
+            port: 18080,
             workers: 2,
             public_base_url: None,
             tls: None,
@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn template_parses_and_validates() {
         let config = Config::parse(CONFIG_TEMPLATE).unwrap();
-        assert_eq!(config.server.port, 8080);
+        assert_eq!(config.server.port, 18080);
         assert_eq!(config.security.whitelist.targets.len(), 4);
         assert_eq!(config.traffic.database, PathBuf::from("./data/traffic.db"));
     }

@@ -4,7 +4,8 @@
 
 仓库只包含一个可执行文件 `upx`：
 
-- `upx serve`：网关服务端，负责协议转发、白名单/SSRF 安全控制、流量统计。
+- `upx serve`：前台运行网关服务端，负责协议转发、白名单/SSRF 安全控制、流量统计。
+- `upx start|stop|restart`：由 CLI 自己维护后台网关进程（不经 systemd），pid 与日志写入数据目录。
 - `upx status|reload|whitelist|traffic|init|config`：本地管理 CLI，通过 Unix Domain Socket 调用网关管理接口。
 
 配置唯一持久化在 `config.toml`，不依赖外部数据库或缓存服务。
@@ -41,12 +42,16 @@ curl -fsSL https://raw.githubusercontent.com/tordorlex/uni-proxy/main/install.sh
   | bash -s -- --version v1.0.0
 ```
 
-### 安装并注册 systemd 服务
+### 启动后台网关
+
+安装脚本只负责文件落地，不注册任何系统服务；网关进程由 CLI 自己管理：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tordorlex/uni-proxy/main/install.sh \
-  | sudo bash -s -- --service
+sudo upx start --config /etc/universal-proxy/config.toml
+sudo upx status --config /etc/universal-proxy/config.toml
 ```
+
+`upx start` 用 `setsid` 分离一个 `upx serve` 子进程，把 pid 写入 `<data-dir>/upx.pid`，日志追加到 `<data-dir>/upx.log`，并轮询管理 Socket 直到网关就绪。
 
 ### 安装参数
 
@@ -56,7 +61,6 @@ curl -fsSL https://raw.githubusercontent.com/tordorlex/uni-proxy/main/install.sh
 | `--install-dir` | root: `/usr/local/bin`；普通用户: `~/.local/bin` | 二进制目录 |
 | `--config-dir` | root: `/etc/universal-proxy`；普通用户: `~/.config/universal-proxy` | 配置目录 |
 | `--data-dir` | root: `/var/lib/universal-proxy`；普通用户: `~/.local/share/universal-proxy` | 数据与备份目录 |
-| `--service` | `false` | 创建 `universal-proxy` 用户、安装并启动 systemd 服务；需要 Linux + root |
 | `--force` | `false` | 已安装相同版本时仍重新安装 |
 | `--base-url` | GitHub Releases | 镜像/私有分发源地址，也可设置 `UPX_RELEASES_URL` |
 | `--dry-run` | `false` | 只打印解析后的平台、版本、目录与下载地址 |
@@ -68,17 +72,16 @@ curl -fsSL https://raw.githubusercontent.com/tordorlex/uni-proxy/main/install.sh
 3. 解压到临时目录，执行 `upx --version` 验证产物可运行、版本与 Tag 一致。
 4. 备份旧二进制到 `<data-dir>/backups/`，再以同目录临时文件 + `rename` 原子替换。
 5. 仅在配置不存在时写入默认 `config.toml`；已有配置、流量数据库和历史备份永不覆盖。
-6. 使用 `--service` 时创建系统用户/目录、生成 systemd unit、`enable --now`，并等待网关健康检查。
-7. 健康检查失败时自动恢复旧二进制并重启服务。
+6. 不注册任何系统服务；安装结束后用 `upx start` 启动由程序自己维护的后台进程。
 
-非 root 安装会把管理 Socket 放到数据目录（默认 `~/.local/share/universal-proxy/admin.sock`），不会尝试创建 `/run/universal-proxy`。
+非 root 安装会把管理 Socket 放到数据目录（默认 `~/.local/share/universal-proxy/admin.sock`），因此不需要 root 权限，也不依赖 systemd。
 
 安装完成后：
 
 ```bash
-systemctl status universal-proxy
-journalctl -u universal-proxy -f
-upx status                 # 自动发现 /etc/universal-proxy/config.toml
+sudo upx start             # 拉起后台进程（pid/日志写入数据目录）
+sudo upx status            # 自动发现 /etc/universal-proxy/config.toml
+tail -f /var/lib/universal-proxy/upx.log
 ```
 
 ### 升级、回退与卸载
@@ -87,7 +90,7 @@ upx status                 # 自动发现 /etc/universal-proxy/config.toml
 # 检查是否有新版本（不下载二进制）
 upx update --check
 
-# 升级到最新版本；服务运行时自动停启并做健康检查
+# 升级到最新版本；后台网关运行时自动停启并做健康检查
 sudo upx update
 
 # 安装/降级到指定版本
@@ -97,26 +100,25 @@ sudo upx update --version v1.2.3
 sudo upx rollback --list
 sudo upx rollback
 
-# 卸载二进制与 systemd unit，保留配置和数据
+# 卸载二进制（先停掉后台网关），保留配置和数据
 sudo upx uninstall
 
 # 同时删除配置、数据和备份
 sudo upx uninstall --purge
 ```
 
-`upx update` 的流程是：下载并校验 → 备份当前版本 → 原子替换 → 重启服务 → 轮询 `/status` 校验新版本号。健康检查失败会自动恢复备份；备份最多保留 3 份，回退会消费最新的一份备份。
+`upx update` 的流程是：下载并校验 → 备份当前版本 → 原子替换 → 重启后台网关 → 轮询 `/status` 校验新版本号。健康检查失败会自动恢复备份；备份最多保留 3 份，回退会消费最新的一份备份。
 
-### 服务管理命令
+### 后台进程管理命令
 
 ```bash
-upx service start
-upx service stop
-upx service restart
-upx service status
-upx service logs -n 200 -f
+upx start      # 启动；已在运行或 Socket 无响应时直接报错
+upx status     # 通过管理 Socket 查询
+upx restart    # 先 stop 再 start
+upx stop       # 发送 SIGTERM 并等待进程退出
 ```
 
-服务日志统一交给 journald，不额外写日志文件。
+前台调试仍可用 `upx serve --config config.toml`。后台进程的 pid 和日志都在数据目录：`<data-dir>/upx.pid`、`<data-dir>/upx.log`，不再依赖 systemd 或 journald。
 
 ### 独立卸载脚本
 
@@ -165,21 +167,23 @@ targets = ["127.0.0.1:8080"]
 
 ```bash
 ./target/release/upx config validate
-./target/release/upx serve --config config.toml
+./target/release/upx serve --config config.toml   # 前台运行
+# 或者
+./target/release/upx start --config config.toml   # 后台运行
 ```
 
 ### 4. 发起代理请求
 
 ```bash
 # HTTP
-curl http://127.0.0.1:8080/http://httpbin.org/get
+curl http://127.0.0.1:18080/http://httpbin.org/get
 
 # HTTPS（网关侧是否使用 TLS 取决于配置）
-curl http://127.0.0.1:8080/https://api.openai.com/v1/models \
+curl http://127.0.0.1:18080/https://api.openai.com/v1/models \
   -H "Authorization: Bearer $OPENAI_API_KEY"
 
 # WebSocket 客户端连接
-# ws://127.0.0.1:8080/ws://echo.websocket.events/ws
+# ws://127.0.0.1:18080/ws://echo.websocket.events/ws
 ```
 
 OpenAI SDK：
@@ -189,7 +193,7 @@ from openai import OpenAI
 
 client = OpenAI(
     api_key="sk-xxx",
-    base_url="http://127.0.0.1:8080/https://api.openai.com/v1",
+    base_url="http://127.0.0.1:18080/https://api.openai.com/v1",
 )
 ```
 
@@ -291,7 +295,7 @@ targets = [
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `server.host` | `0.0.0.0` | 监听地址 |
-| `server.port` | `8080` | 监听端口 |
+| `server.port` | `18080` | 监听端口 |
 | `server.workers` | `2` | Tokio worker 数；`0` 使用运行时默认 |
 | `server.public_base_url` | 无 | 重写重定向时使用的公网 Origin |
 | `server.tls.cert/key` | 无 | 可选原生 TLS 证书/私钥 |
@@ -325,7 +329,8 @@ targets = [
 
 ```bash
 upx init [--path config.toml] [--force]
-upx serve --config config.toml
+upx serve --config config.toml            # 前台运行
+upx start | stop | restart                # 自管后台进程
 upx status [--config config.toml] [--socket /path/admin.sock]
 upx reload
 upx config validate
@@ -348,12 +353,13 @@ upx version
 upx update [--version v1.2.3] [--check] [--force] [--base-url URL]
 upx rollback [--list] [--yes]
 upx uninstall [--purge] [--yes]
-upx service start|stop|restart|status|logs [-n 200] [-f]
 ```
 
 `--config` 和 `--socket` 是全局参数，可以放在子命令前或后。未显式指定 `--config` 时，依次查找 `./config.toml`、`$XDG_CONFIG_HOME/universal-proxy/config.toml`、`/etc/universal-proxy/config.toml`，因此系统安装后直接执行 `sudo upx status` 即可。
 
-`update` / `rollback` / `uninstall` 会读取安装脚本写入的 `<config-dir>/install.toml` 来定位二进制、配置、数据目录；没有该文件时按当前可执行文件所在目录和当前用户推断。升级与回退的服务控制仅支持 Linux systemd。
+如果同一台机器上同时存在用户级安装（`~/.config/universal-proxy/config.toml`）和系统级安装（`/etc/universal-proxy/config.toml`），CLI 会优先使用用户级那份，`upx status` 连的就是用户级配置里的 Socket，而不是系统网关的 Socket。`upx config validate` 会打印实际解析到的配置文件与管理 Socket；显式传 `--config /etc/universal-proxy/config.toml` 即可对齐。`start` / `stop` / `restart` / `update` / `rollback` 只认配置文件里的 Socket，传 `--socket` 会直接报错。
+
+`update` / `rollback` / `uninstall` 会读取安装脚本写入的 `<config-dir>/install.toml` 来定位二进制、配置、数据目录；没有该文件时按当前可执行文件所在目录和当前用户推断。升级与回退通过 `<data-dir>/upx.pid` 和管理 Socket 控制后台进程，Linux 与 macOS 行为一致。
 
 ### 流量查询
 
@@ -439,47 +445,25 @@ CLI 不直接修改数据库或运行中的配置，所有修改都通过管理�
 
 SSE 的协议归类：请求带 `Accept: text/event-stream` 时计入 `sse`，否则计入 `http`。WebSocket 固定计入 `websocket`。
 
-## 部署示例（systemd）
+## 部署示例（自管后台进程）
 
-仓库中的 [`deploy/universal-proxy.service`](deploy/universal-proxy.service) 就是 `install.sh --service` 使用的模板，默认路径与一键安装一致：
+`upx start` 以 `setsid` 把 `upx serve` 分离出去，pid 与日志都落在数据目录：
 
-```ini
-[Unit]
-Description=Universal Proxy gateway
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=universal-proxy
-Group=universal-proxy
-ExecStart=/usr/local/bin/upx serve --config /etc/universal-proxy/config.toml
-WorkingDirectory=/var/lib/universal-proxy
-RuntimeDirectory=universal-proxy
-RuntimeDirectoryMode=0700
-Restart=on-failure
-RestartSec=3
-TimeoutStopSec=30
-LimitNOFILE=65535
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/etc/universal-proxy /var/lib/universal-proxy /run/universal-proxy
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-
-[Install]
-WantedBy=multi-user.target
+```text
+/var/lib/universal-proxy/upx.pid
+/var/lib/universal-proxy/upx.log
 ```
 
 运行用户需要：
 
 - 读取 `/etc/universal-proxy/config.toml` 及 TLS 证书/私钥的权限。
-- 可写 `/var/lib/universal-proxy/`（流量数据库和备份）。
-- 可写管理 Socket 所在目录（默认 `/run/universal-proxy`，systemd 的 `RuntimeDirectory` 会创建）。
-- 可写 `/etc/universal-proxy/` 与 `config.toml`：白名单热更新由服务进程原子写回。安装脚本把目录设为 `0770`、文件设为 `0660`，属主为 `root:universal-proxy`。
+- 可写 `/var/lib/universal-proxy/`（流量数据库、备份、pid 与日志）。
+- 可写管理 Socket 所在目录（默认 `/run/universal-proxy`；网关启动时会自行创建，非 root 部署改到数据目录即可）。
+- 可写 `/etc/universal-proxy/` 与 `config.toml`：白名单热更新由网关进程原子写回。
 
-`LimitNOFILE` 对 5000+ 并发长连接很重要。
+网关本身不需要 root：先 `chown -R <账号> /etc/universal-proxy /var/lib/universal-proxy`，再用该账号执行 `upx start`。以 root 启动虽然可行，但会让一个对公网监听的服务拥有 root 权限。
+
+如果希望由外部守护器（systemd、launchd、supervisord 等）托管进程，可以直接用它调用 `upx serve --config /etc/universal-proxy/config.toml`，并用 `Restart=on-failure`、`LimitNOFILE=65535` 之类的常规参数；此时停止进程要使用守护器自己的命令，而不是 `upx stop`，避免两套机制争抢同一个 pid 与 Socket。`LimitNOFILE` 对 5000+ 并发长连接很重要。
 
 ## 发布流程（维护者）
 
@@ -519,7 +503,6 @@ Tag 必须是 `vMAJOR.MINOR.PATCH`（可带 `-beta.1` 等预发布后缀），�
 upx/
 ├── upx
 ├── config.toml
-├── universal-proxy.service
 └── LICENSE
 ```
 
@@ -571,6 +554,7 @@ cargo fmt --all -- --check
 - 流量统计、实时指标、关闭时落盘。
 - 安装脚本：平台/架构识别、SHA256 失败拒绝、原子替换、配置保留、dry-run。
 - 生命周期命令：版本解析、Release URL、checksums 解析、备份列表、路径安全。
+- 后台进程：`upx start` 拉起真实网关、`status` 可见、重复 start 报错、`stop`/`restart` 行为。
 
 ## 项目结构
 
@@ -580,8 +564,7 @@ project/
 │   ├── ci.yml              # push/PR 格式、Clippy、测试
 │   └── release.yml         # Tag 触发的四平台构建与 Release
 ├── deploy/
-│   ├── config.toml         # 安装脚本使用的默认配置
-│   └── universal-proxy.service
+│   └── config.toml         # 安装脚本使用的默认配置
 ├── scripts/
 │   ├── package-release.sh  # 生成固定名称的发布压缩包
 │   ├── test-install.sh     # 安装脚本端到端测试
@@ -611,7 +594,8 @@ src/
 │   └── server.rs           # Unix Socket HTTP 服务
 └── cli/
     ├── client.rs
-    ├── lifecycle.rs        # update / rollback / uninstall / systemd
+    ├── daemon.rs           # start / stop / restart 后台进程
+    ├── lifecycle.rs        # update / rollback / uninstall
     ├── status.rs
     ├── whitelist.rs
     └── traffic.rs

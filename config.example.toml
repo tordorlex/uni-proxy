@@ -3,7 +3,7 @@
 
 [server]
 host = "0.0.0.0"
-port = 8080
+port = 18080
 # 0 lets Tokio choose the default number of worker threads.
 workers = 2
 # Optional public origin used when rewriting redirect Location headers.

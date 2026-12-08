@@ -49,6 +49,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 ureq = { version = "2.12", default-features = false, features = ["tls", "proxy-from-env"] }
 webpki-roots = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 futures-util = "0.3"
 rcgen = "0.14.7"

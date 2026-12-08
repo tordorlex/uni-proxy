@@ -58,7 +58,6 @@ exit 0
 EOF
     chmod 0755 "$directory/upx/upx"
     cp "$ROOT/deploy/config.toml" "$directory/upx/config.toml"
-    cp "$ROOT/deploy/universal-proxy.service" "$directory/upx/universal-proxy.service"
     cp "$ROOT/LICENSE" "$directory/upx/LICENSE"
     tar -czf "$WORK/$ASSET" -C "$directory" upx
 }

@@ -4,25 +4,23 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/tordorlex/uni-proxy/main/install.sh | bash
 #   curl -fsSL ... | bash -s -- --version v1.0.0
-#   curl -fsSL ... | bash -s -- --service
 #
 # The script downloads a GitHub Release archive, verifies its SHA256 checksum,
-# installs the binary and a default config, and optionally registers a systemd
-# service. It never uses the GitHub API and never needs a GitHub token.
+# and installs the binary and a default config. It never uses the GitHub API
+# and never needs a GitHub token. The gateway is started afterwards with
+# `upx start`, which manages its own background process.
 
 set -euo pipefail
 umask 022
 
 REPO="${UPX_REPO:-tordorlex/uni-proxy}"
 SERVICE_NAME="universal-proxy"
-SYSTEM_USER="universal-proxy"
-SYSTEM_UNIT="/etc/systemd/system/${SERVICE_NAME}.service"
+LEGACY_UNIT="/etc/systemd/system/universal-proxy.service"
 
 VERSION="latest"
 INSTALL_DIR=""
 CONFIG_DIR=""
 DATA_DIR=""
-SERVICE=0
 FORCE=0
 DRY_RUN=0
 BASE_URL="${UPX_RELEASES_URL:-https://github.com/${REPO}/releases}"
@@ -63,8 +61,6 @@ Options:
   --data-dir <dir>      Persistent data and backup directory
                         (default: /var/lib/universal-proxy, or
                         ~/.local/share/universal-proxy for non-root users).
-  --service             Create the ${SYSTEM_USER} user, install the systemd unit,
-                        enable it, and start the gateway. Requires Linux + root.
   --force               Reinstall even if the target version is already present.
   --base-url <url>      Release base URL (default:
                         https://github.com/${REPO}/releases).
@@ -78,7 +74,8 @@ Environment:
 Examples:
   curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | bash
   curl -fsSL ... | bash -s -- --version v1.0.0
-  curl -fsSL ... | bash -s -- --service
+
+After installing, start the gateway in the background with `upx start`.
 EOF
 }
 
@@ -118,10 +115,6 @@ while [ $# -gt 0 ]; do
             ;;
         --data-dir=*)
             DATA_DIR="${1#*=}"
-            shift
-            ;;
-        --service)
-            SERVICE=1
             shift
             ;;
         --force)
@@ -226,7 +219,7 @@ if [ -z "$DATA_DIR" ]; then
 fi
 
 # Strip trailing slashes, then require absolute paths without characters that
-# would need escaping in systemd units or sed replacements.
+# would need escaping in shell or sed replacements.
 strip_slash() {
     local value="$1"
     while [ "${value%/}" != "$value" ] && [ "$value" != "/" ]; do
@@ -253,18 +246,6 @@ validate_path "--install-dir" "$INSTALL_DIR"
 validate_path "--config-dir" "$CONFIG_DIR"
 validate_path "--data-dir" "$DATA_DIR"
 
-if [ "$SERVICE" -eq 1 ]; then
-    [ "$OS" = "linux" ] || die "--service is only supported on Linux (systemd)"
-    [ "$IS_ROOT" -eq 1 ] || die "--service requires root; re-run with sudo"
-    [ -d /run/systemd/system ] || die "--service requires a running systemd instance"
-    command -v systemctl >/dev/null 2>&1 || die "--service requires systemctl"
-    for path in "$INSTALL_DIR" "$CONFIG_DIR" "$DATA_DIR"; do
-        case "$path" in
-            /home/*|/root/*) die "--service does not support directories under /home or /root: $path" ;;
-        esac
-    done
-fi
-
 if [ -n "$TAG" ]; then
     RELEASE_BASE="${BASE_URL}/download/${TAG}"
 else
@@ -283,7 +264,6 @@ Download URL:   ${ASSET_URL}
 Install dir:    ${INSTALL_DIR}
 Config dir:     ${CONFIG_DIR}
 Data dir:       ${DATA_DIR}
-Service:        $([ "$SERVICE" -eq 1 ] && echo yes || echo no)
 EOF
     exit 0
 fi
@@ -366,7 +346,7 @@ fi
 
 # The archive is checksum-verified, but a compromised release must not be able
 # to write outside the staging directory. Reject absolute/traversal paths and
-# links, then extract only the three members this installer consumes.
+# links, then extract only the members this installer consumes.
 ARCHIVE_LIST="$(tar -tzf "${TMP_DIR}/${ASSET}")" || die "failed to list ${ASSET}"
 if grep -Eq '(^/|(^|/)\.\.(/|$))' <<< "$ARCHIVE_LIST"; then
     die "archive contains an unsafe path"
@@ -377,7 +357,7 @@ if tar -tvzf "${TMP_DIR}/${ASSET}" | \
 fi
 mkdir -p "${TMP_DIR}/extract"
 if ! tar --no-same-owner -xzf "${TMP_DIR}/${ASSET}" -C "${TMP_DIR}/extract" \
-    upx/upx upx/config.toml upx/universal-proxy.service; then
+    upx/upx upx/config.toml; then
     die "failed to extract ${ASSET}"
 fi
 NEW_BINARY="${TMP_DIR}/extract/upx/upx"
@@ -404,35 +384,6 @@ if [ -n "$CURRENT_VERSION" ] && [ "$CURRENT_VERSION" = "$NEW_VERSION" ] && [ "$F
     log "upx v${NEW_VERSION} is already installed at ${TARGET}"
 fi
 
-if [ "$SERVICE" -eq 1 ]; then
-    log "Preparing the ${SYSTEM_USER} service account"
-    if ! command -v useradd >/dev/null 2>&1; then
-        die "useradd is required to create the ${SYSTEM_USER} system user"
-    fi
-    if ! command -v getent >/dev/null 2>&1 || ! getent group "$SYSTEM_USER" >/dev/null 2>&1; then
-        groupadd --system "$SYSTEM_USER" 2>/dev/null || {
-            getent group "$SYSTEM_USER" >/dev/null 2>&1 || die "failed to create group ${SYSTEM_USER}"
-        }
-    fi
-    if ! id -u "$SYSTEM_USER" >/dev/null 2>&1; then
-        NOLOGIN="$(command -v nologin 2>/dev/null || true)"
-        [ -n "$NOLOGIN" ] || NOLOGIN="/bin/false"
-        useradd --system --gid "$SYSTEM_USER" --home-dir "$DATA_DIR" \
-            --no-create-home --shell "$NOLOGIN" "$SYSTEM_USER" \
-            || die "failed to create user ${SYSTEM_USER}"
-    fi
-fi
-
-SERVICE_UNIT_EXISTS=0
-[ -f "$SYSTEM_UNIT" ] && SERVICE_UNIT_EXISTS=1
-SERVICE_WAS_ACTIVE=0
-if [ "$SERVICE_UNIT_EXISTS" -eq 1 ] && [ "$OS" = "linux" ] && [ -d /run/systemd/system ]; then
-    if systemctl is-active --quiet "$SERVICE_NAME"; then
-        SERVICE_WAS_ACTIVE=1
-    fi
-fi
-
-BACKUP_BINARY=""
 if [ "$NEED_BINARY" -eq 1 ] && [ -x "$TARGET" ]; then
     OLD_VERSION="${CURRENT_VERSION:-unknown}"
     BACKUP_DIR="${DATA_DIR}/backups/${OLD_VERSION}-$(date +%s)"
@@ -445,7 +396,6 @@ version = "${OLD_VERSION}"
 installed_at = $(date +%s)
 source = "${TARGET}"
 EOF
-    BACKUP_BINARY="${BACKUP_DIR}/upx"
 fi
 
 CONFIG_CREATED=0
@@ -479,40 +429,11 @@ data_dir = "${DATA_DIR}"
 EOF
 mv -f "${CONFIG_DIR}/install.toml.tmp" "${CONFIG_DIR}/install.toml"
 
-SERVICE_MANAGED=0
-if [ "$SERVICE" -eq 1 ]; then
-    SERVICE_MANAGED=1
-elif [ "$SERVICE_UNIT_EXISTS" -eq 1 ] && [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
-    SERVICE_MANAGED=1
-fi
-
-if [ "$SERVICE" -eq 1 ]; then
-    log "Installing the systemd unit"
-    UNIT_TMP="${TMP_DIR}/universal-proxy.service"
-    sed -e "s#/usr/local/bin/upx#${INSTALL_DIR}/upx#g" \
-        -e "s#/etc/universal-proxy#${CONFIG_DIR}#g" \
-        -e "s#/var/lib/universal-proxy#${DATA_DIR}#g" \
-        "${TMP_DIR}/extract/upx/universal-proxy.service" > "$UNIT_TMP"
-    cp "$UNIT_TMP" "${SYSTEM_UNIT}.tmp.$$"
-    chmod 0644 "${SYSTEM_UNIT}.tmp.$$"
-    mv -f "${SYSTEM_UNIT}.tmp.$$" "$SYSTEM_UNIT" || die "failed to install ${SYSTEM_UNIT}"
-    systemctl daemon-reload || die "systemctl daemon-reload failed"
-fi
-
 if [ "$IS_ROOT" -eq 1 ]; then
-    if [ "$SERVICE" -eq 1 ] || [ "$SERVICE_UNIT_EXISTS" -eq 1 ]; then
-        # The gateway process itself persists whitelist changes back to
-        # config.toml with an atomic rename, so the service group needs write
-        # access to the directory as well as the file.
-        chown root:"$SYSTEM_USER" "$CONFIG_DIR" 2>/dev/null || true
-        chmod 0770 "$CONFIG_DIR"
-        chown root:"$SYSTEM_USER" "${CONFIG_DIR}/config.toml" 2>/dev/null || true
-        chmod 0660 "${CONFIG_DIR}/config.toml"
-        chown -R "$SYSTEM_USER:$SYSTEM_USER" "$DATA_DIR" 2>/dev/null || true
-        chmod 0750 "$DATA_DIR"
-    fi
     chown root:root "${CONFIG_DIR}/install.toml" 2>/dev/null || true
     chmod 0644 "${CONFIG_DIR}/install.toml"
+    chmod 0755 "$CONFIG_DIR" 2>/dev/null || true
+    chmod 0750 "$DATA_DIR" 2>/dev/null || true
 else
     chmod 0755 "$CONFIG_DIR" 2>/dev/null || true
     chmod 0750 "$DATA_DIR" 2>/dev/null || true
@@ -527,76 +448,26 @@ if [ "$NEED_BINARY" -eq 1 ]; then
         rm -f "$STAGED"
         die "failed to replace ${TARGET}"
     fi
-    BINARY_REPLACED=1
 else
-    BINARY_REPLACED=0
+    log "upx v${NEW_VERSION} is already installed"
 fi
 
-start_or_restart_service() {
-    if [ "$SERVICE_WAS_ACTIVE" -eq 1 ] || [ "$SERVICE" -eq 1 ]; then
-        systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
-        systemctl restart "$SERVICE_NAME"
-    fi
-}
+case ":${PATH}:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *) warn "${INSTALL_DIR} is not in PATH; add it to your shell profile" ;;
+esac
 
-health_check() {
-    local attempt=0 status_output
-    while [ "$attempt" -lt 20 ]; do
-        if systemctl is-active --quiet "$SERVICE_NAME" \
-            && status_output="$("$TARGET" status --config "${CONFIG_DIR}/config.toml" 2>/dev/null)" \
-            && printf '%s\n' "$status_output" | \
-                awk -v expected="$NEW_VERSION" '$1 == "Version" && $2 == expected { found = 1 } END { exit found ? 0 : 1 }'; then
-            return 0
-        fi
-        attempt=$((attempt + 1))
-        sleep 1
-    done
-    return 1
-}
-
-if [ "$SERVICE_MANAGED" -eq 1 ] && [ "$OS" = "linux" ] && [ -d /run/systemd/system ]; then
-    if [ "$SERVICE" -eq 1 ] || [ "$BINARY_REPLACED" -eq 1 ]; then
-        log "Starting ${SERVICE_NAME}"
-        if ! start_or_restart_service; then
-            warn "failed to start ${SERVICE_NAME}"
-        fi
-        if systemctl is-active --quiet "$SERVICE_NAME"; then
-            if health_check; then
-                ok "Service ${SERVICE_NAME} is running"
-            else
-                warn "service did not become healthy"
-                systemctl status "$SERVICE_NAME" --no-pager --full || true
-                journalctl -u "$SERVICE_NAME" -n 40 --no-pager || true
-                if [ -n "$BACKUP_BINARY" ] && [ -f "$BACKUP_BINARY" ]; then
-                    warn "restoring the previous binary from ${BACKUP_BINARY}"
-                    cp "$BACKUP_BINARY" "${TARGET}.rollback.$$"
-                    chmod 0755 "${TARGET}.rollback.$$"
-                    mv -f "${TARGET}.rollback.$$" "$TARGET"
-                    systemctl restart "$SERVICE_NAME" || true
-                    die "new version failed its health check; the previous binary was restored"
-                fi
-                systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
-                die "service failed its health check"
-            fi
-        elif [ "$SERVICE" -eq 1 ]; then
-            systemctl status "$SERVICE_NAME" --no-pager --full || true
-            die "failed to start ${SERVICE_NAME}"
-        fi
-    fi
+if [ -f "$LEGACY_UNIT" ]; then
+    warn "${LEGACY_UNIT} still exists; the gateway no longer uses systemd."
+    printf '  Remove the old service with:\n'
+    printf '    sudo systemctl disable --now %s\n' "$SERVICE_NAME"
+    printf '    sudo rm %s\n' "$LEGACY_UNIT"
+    printf '    sudo systemctl daemon-reload\n'
 fi
 
-if [ "$SERVICE" -eq 0 ]; then
-    if [ "$SERVICE_UNIT_EXISTS" -eq 1 ] && [ "$SERVICE_WAS_ACTIVE" -eq 0 ]; then
-        warn "${SYSTEM_UNIT} exists but the service is stopped; start it with: systemctl start ${SERVICE_NAME}"
-    fi
-    case ":${PATH}:" in
-        *":${INSTALL_DIR}:"*) ;;
-        *) warn "${INSTALL_DIR} is not in PATH; add it to your shell profile" ;;
-    esac
-fi
-
-if [ "$IS_ROOT" -eq 1 ] && [ "$SERVICE" -eq 0 ]; then
-    warn "run \`${TARGET} serve --config ${CONFIG_DIR}/config.toml\` to start the gateway"
+if ! [ -f "$LEGACY_UNIT" ] \
+    && "$TARGET" status --config "${CONFIG_DIR}/config.toml" >/dev/null 2>&1; then
+    warn "a gateway is already running; run \`${TARGET} restart --config ${CONFIG_DIR}/config.toml\` to load v${NEW_VERSION}"
 fi
 
 ok "upx v${NEW_VERSION} installed"
@@ -605,11 +476,11 @@ printf '  Binary:  %s\n' "$TARGET"
 printf '  Config:  %s\n' "${CONFIG_DIR}/config.toml"
 printf '  Data:    %s\n' "$DATA_DIR"
 if [ "$CONFIG_CREATED" -eq 0 ]; then
-    printf '  Config file was kept; review it before restarting.\n'
+    printf '  Config file was kept; review it before starting the gateway.\n'
 fi
-if [ "$SERVICE" -eq 1 ]; then
-    printf '\n  systemctl status %s\n' "$SERVICE_NAME"
-    printf '  journalctl -u %s -f\n' "$SERVICE_NAME"
-else
-    printf '\n  Next: upx status --config %s/config.toml\n' "$CONFIG_DIR"
+printf '\n  Start:  %s start --config %s/config.toml\n' "$TARGET" "$CONFIG_DIR"
+printf '  Status: %s status --config %s/config.toml\n' "$TARGET" "$CONFIG_DIR"
+printf '  Stop:   %s stop --config %s/config.toml\n' "$TARGET" "$CONFIG_DIR"
+if [ "$IS_ROOT" -eq 1 ]; then
+    printf '\n  Note: run `upx start` as the account that should own the gateway process.\n'
 fi

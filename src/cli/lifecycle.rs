@@ -1,4 +1,7 @@
-//! Install, upgrade, rollback, uninstall and systemd helpers.
+//! Install, upgrade, rollback and uninstall helpers.
+//!
+//! The gateway process itself is owned by `cli::daemon`; nothing here talks to
+//! systemd.
 //!
 //! Releases are plain archives on GitHub Releases. The updater deliberately
 //! avoids the GitHub API: `releases/latest/download/...` redirects to the
@@ -10,19 +13,17 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Subcommand};
+use clap::Args;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::Config;
-use crate::management::StatusResponse;
+use crate::cli::daemon;
 
 const SERVICE_NAME: &str = "universal-proxy";
-const SYSTEM_UNIT_PATH: &str = "/etc/systemd/system/universal-proxy.service";
 const DEFAULT_RELEASES_URL: &str = "https://github.com/tordorlex/uni-proxy/releases";
 const DEFAULT_SYSTEM_INSTALL_DIR: &str = "/usr/local/bin";
 const DEFAULT_SYSTEM_DATA_DIR: &str = "/var/lib/universal-proxy";
@@ -92,33 +93,6 @@ pub struct UninstallArgs {
     pub data_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Args)]
-pub struct ServiceArgs {
-    #[command(subcommand)]
-    pub command: ServiceCommand,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ServiceCommand {
-    /// Start the systemd service.
-    Start,
-    /// Stop the systemd service.
-    Stop,
-    /// Restart the systemd service.
-    Restart,
-    /// Show `systemctl status` output.
-    Status,
-    /// Show service logs from journald.
-    Logs {
-        /// Number of journal lines to show.
-        #[arg(short = 'n', long, default_value_t = 100)]
-        lines: usize,
-        /// Follow new log lines.
-        #[arg(short, long)]
-        follow: bool,
-    },
-}
-
 #[derive(Debug, Clone)]
 struct Platform {
     os: &'static str,
@@ -126,10 +100,10 @@ struct Platform {
 }
 
 #[derive(Debug, Clone)]
-struct InstallInfo {
-    install_dir: PathBuf,
-    config_dir: PathBuf,
-    data_dir: PathBuf,
+pub(crate) struct InstallInfo {
+    pub(crate) install_dir: PathBuf,
+    pub(crate) config_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,7 +127,7 @@ struct Backup {
     meta: BackupMeta,
 }
 
-pub fn update(config_path: &Path, socket: Option<&Path>, args: UpdateArgs) -> Result<()> {
+pub fn update(config_path: &Path, args: UpdateArgs) -> Result<()> {
     let info = load_install_info(config_path)?;
     let platform = current_platform()?;
     let asset = asset_name(&platform);
@@ -243,60 +217,49 @@ pub fn update(config_path: &Path, socket: Option<&Path>, args: UpdateArgs) -> Re
         backup.binary.display()
     );
 
-    let was_active = service_is_active();
-    if was_active {
-        println!("Stopping {SERVICE_NAME}.service");
-        run_checked(systemctl_command(&["stop", SERVICE_NAME]), "systemctl stop")?;
+    let was_running = daemon::is_running(config_path)?;
+    if was_running {
+        println!("Stopping the background gateway");
+        daemon::stop(config_path)?;
     }
 
     if let Err(error) = atomic_install(&new_binary, &destination) {
-        if was_active {
-            let _ = run_checked(
-                systemctl_command(&["start", SERVICE_NAME]),
-                "systemctl start",
-            );
+        if was_running {
+            let _ = start_and_check(config_path, &backup.meta.version);
         }
         return Err(error);
     }
     println!("Installed upx v{new_version} to {}", destination.display());
 
-    if was_active {
-        if let Err(error) = start_and_verify(config_path, socket, &new_version) {
+    if was_running {
+        if let Err(error) = start_and_check(config_path, &new_version) {
             eprintln!("error: {error:#}");
             eprintln!("Restoring the previous release ...");
             let restore = atomic_install(&backup.binary, &destination);
-            let restart = run_checked(
-                systemctl_command(&["start", SERVICE_NAME]),
-                "systemctl start",
-            );
+            let restart = start_and_check(config_path, &backup.meta.version);
             match (restore, restart) {
                 (Ok(()), Ok(())) => bail!(
-                    "v{new_version} failed its health check; restored v{} and restarted the service",
+                    "v{new_version} failed to start; restored v{} and restarted the gateway",
                     backup.meta.version
                 ),
                 (restore, restart) => bail!(
-                    "v{new_version} failed its health check; automatic rollback also failed \
+                    "v{new_version} failed to start; automatic rollback also failed \
                      (restore: {:?}, restart: {:?})",
                     restore.err().map(|error| error.to_string()),
                     restart.err().map(|error| error.to_string())
                 ),
             }
         }
-        println!("Service is running upx v{new_version}.");
-    } else if service_unit_installed() {
-        println!(
-            "{SERVICE_NAME}.service is installed but was not running; start it with \
-             `systemctl start {SERVICE_NAME}`."
-        );
+        println!("The background gateway is running upx v{new_version}.");
     } else {
-        println!("Restart any running gateway process to use the new binary.");
+        println!("Start the gateway with `upx start` to use the new binary.");
     }
 
     prune_backups(&info.data_dir, BACKUPS_TO_KEEP);
     Ok(())
 }
 
-pub fn rollback(config_path: &Path, socket: Option<&Path>, args: RollbackArgs) -> Result<()> {
+pub fn rollback(config_path: &Path, args: RollbackArgs) -> Result<()> {
     let info = load_install_info(config_path)?;
     let install_dir = resolve_install_dir(args.install_dir.as_deref(), &info)?;
     let destination = install_dir.join(binary_file_name());
@@ -352,40 +315,32 @@ pub fn rollback(config_path: &Path, socket: Option<&Path>, args: RollbackArgs) -
     let safety_copy = install_dir.join(format!(".upx.rollback.{}", std::process::id()));
     copy_executable(&destination, &safety_copy)?;
 
-    let was_active = service_is_active();
-    if was_active {
-        println!("Stopping {SERVICE_NAME}.service");
-        if let Err(error) =
-            run_checked(systemctl_command(&["stop", SERVICE_NAME]), "systemctl stop")
-        {
+    let was_running = daemon::is_running(config_path)?;
+    if was_running {
+        println!("Stopping the background gateway");
+        if let Err(error) = daemon::stop(config_path) {
             let _ = fs::remove_file(&safety_copy);
             return Err(error);
         }
     }
 
     if let Err(error) = atomic_install(&backup.binary, &destination) {
-        if was_active {
-            let _ = run_checked(
-                systemctl_command(&["start", SERVICE_NAME]),
-                "systemctl start",
-            );
+        if was_running {
+            let _ = start_and_check(config_path, crate::VERSION);
         }
         let _ = fs::remove_file(&safety_copy);
         return Err(error);
     }
 
-    if was_active {
-        if let Err(error) = start_and_verify(config_path, socket, &backup_version) {
+    if was_running {
+        if let Err(error) = start_and_check(config_path, &backup_version) {
             eprintln!("error: {error:#}");
             eprintln!("Restoring v{} ...", crate::VERSION);
             let restore = atomic_install(&safety_copy, &destination);
-            let restart = run_checked(
-                systemctl_command(&["start", SERVICE_NAME]),
-                "systemctl start",
-            );
+            let restart = start_and_check(config_path, crate::VERSION);
             match (restore, restart) {
                 (Ok(()), Ok(())) => bail!(
-                    "rollback to v{backup_version} failed its health check; restored v{}",
+                    "rollback to v{backup_version} failed to start; restored v{}",
                     crate::VERSION
                 ),
                 (restore, restart) => bail!(
@@ -409,10 +364,10 @@ pub fn rollback(config_path: &Path, socket: Option<&Path>, args: RollbackArgs) -
     prune_backups(&info.data_dir, BACKUPS_TO_KEEP);
 
     println!("Rolled back to upx v{backup_version}.");
-    if was_active {
-        println!("Service is running upx v{backup_version}.");
+    if was_running {
+        println!("The background gateway is running upx v{backup_version}.");
     } else {
-        println!("Restart any running gateway process to use the restored binary.");
+        println!("Start the gateway with `upx start` to use the restored binary.");
     }
     Ok(())
 }
@@ -437,32 +392,11 @@ pub fn uninstall(config_path: &Path, args: UninstallArgs) -> Result<()> {
         confirm(&format!("{action}? [y/N] "))?;
     }
 
-    if service_unit_installed() {
-        if systemd_available() {
-            println!("Stopping and disabling {SERVICE_NAME}.service");
-            run_checked(
-                systemctl_command(&["disable", "--now", SERVICE_NAME]),
-                "systemctl disable --now",
-            )?;
-        } else {
-            eprintln!(
-                "warning: {SYSTEM_UNIT_PATH} exists but systemd is not running; \
-                 the service was not stopped"
-            );
-        }
-        if let Err(error) = fs::remove_file(SYSTEM_UNIT_PATH) {
-            if error.kind() != io::ErrorKind::NotFound {
-                return Err(error).with_context(|| format!("failed to remove {SYSTEM_UNIT_PATH}"));
-            }
-        }
-        if systemd_available() {
-            let _ = run_checked(
-                systemctl_command(&["daemon-reload"]),
-                "systemctl daemon-reload",
-            );
-        }
-        println!("Removed {SYSTEM_UNIT_PATH}");
+    if daemon::is_running(config_path)? {
+        println!("Stopping the background gateway");
+        daemon::stop(config_path)?;
     }
+    daemon::clear_pid_file(config_path)?;
 
     let binary = install_dir.join(binary_file_name());
     match fs::remove_file(&binary) {
@@ -497,12 +431,6 @@ pub fn uninstall(config_path: &Path, args: UninstallArgs) -> Result<()> {
         if runtime_dir.exists() {
             let _ = fs::remove_dir_all(&runtime_dir);
         }
-        if system_user_exists() {
-            println!(
-                "The `{SERVICE_NAME}` system user was left in place; remove it with \
-                 `userdel {SERVICE_NAME}` if it is no longer needed."
-            );
-        }
     } else {
         println!("Configuration kept at {}", config_dir.display());
         println!("Data kept at {}", data_dir.display());
@@ -512,133 +440,15 @@ pub fn uninstall(config_path: &Path, args: UninstallArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn service(args: ServiceArgs) -> Result<()> {
-    if !systemd_available() {
+fn start_and_check(config_path: &Path, expected: &str) -> Result<()> {
+    let status = daemon::start(config_path)?;
+    if status.version != expected {
         bail!(
-            "systemd is not available on this host; the gateway can still be run manually \
-             with `upx serve --config <path>`"
+            "the gateway reports v{}, but v{expected} was expected",
+            status.version
         );
-    }
-    match args.command {
-        ServiceCommand::Start => {
-            run_checked(
-                systemctl_command(&["start", SERVICE_NAME]),
-                "systemctl start",
-            )?;
-            println!("Started {SERVICE_NAME}.service.");
-        }
-        ServiceCommand::Stop => {
-            run_checked(systemctl_command(&["stop", SERVICE_NAME]), "systemctl stop")?;
-            println!("Stopped {SERVICE_NAME}.service.");
-        }
-        ServiceCommand::Restart => {
-            run_checked(
-                systemctl_command(&["restart", SERVICE_NAME]),
-                "systemctl restart",
-            )?;
-            println!("Restarted {SERVICE_NAME}.service.");
-        }
-        ServiceCommand::Status => {
-            let status = Command::new("systemctl")
-                .args(["--no-pager", "--full", "status", SERVICE_NAME])
-                .status()
-                .context("failed to execute systemctl")?;
-            if !status.success() && status.code() != Some(3) {
-                bail!("systemctl status exited with {status}");
-            }
-        }
-        ServiceCommand::Logs { lines, follow } => {
-            let mut command = Command::new("journalctl");
-            command
-                .args(["--no-pager", "-u", SERVICE_NAME, "-n"])
-                .arg(lines.to_string());
-            if follow {
-                command.arg("-f");
-            }
-            let status = command.status().context("failed to execute journalctl")?;
-            if !status.success() {
-                bail!("journalctl exited with {status}");
-            }
-        }
     }
     Ok(())
-}
-
-fn start_and_verify(config_path: &Path, socket: Option<&Path>, expected: &str) -> Result<()> {
-    run_checked(
-        systemctl_command(&["start", SERVICE_NAME]),
-        "systemctl start",
-    )?;
-    let Some(socket) = health_socket(config_path, socket) else {
-        eprintln!(
-            "warning: cannot read {}; skipping the gateway health check",
-            config_path.display()
-        );
-        return Ok(());
-    };
-    wait_for_version(&socket, expected)
-}
-
-fn health_socket(config_path: &Path, socket: Option<&Path>) -> Option<PathBuf> {
-    if let Some(socket) = socket {
-        return Some(socket.to_path_buf());
-    }
-    Config::load(config_path)
-        .ok()
-        .map(|config| config.socket_path(config_path))
-}
-
-fn wait_for_version(socket: &Path, expected: &str) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut last_error = None;
-    while Instant::now() < deadline {
-        match fetch_status(socket) {
-            Ok(status) if status.version == expected => return Ok(()),
-            Ok(status) => {
-                last_error = Some(format!(
-                    "gateway reports v{}, expected v{expected}",
-                    status.version
-                ));
-            }
-            Err(error) => last_error = Some(format!("{error:#}")),
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    bail!(
-        "gateway did not become healthy within 30s (socket {}): {}",
-        socket.display(),
-        last_error.unwrap_or_else(|| "no response".to_string())
-    )
-}
-
-#[cfg(unix)]
-fn fetch_status(socket: &Path) -> Result<StatusResponse> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket)
-        .with_context(|| format!("cannot connect to {}", socket.display()))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    stream
-        .write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .context("failed to send management request")?;
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .context("failed to read management response")?;
-    let (headers, body) = response
-        .split_once("\r\n\r\n")
-        .context("malformed management response")?;
-    let status_line = headers.lines().next().unwrap_or_default();
-    if !status_line.contains(" 200 ") {
-        bail!("management API returned {status_line}");
-    }
-    serde_json::from_str(body.trim()).context("invalid management status JSON")
-}
-
-#[cfg(not(unix))]
-fn fetch_status(_socket: &Path) -> Result<StatusResponse> {
-    bail!("gateway health checks require Unix domain sockets")
 }
 
 fn current_platform() -> Result<Platform> {
@@ -1082,7 +892,7 @@ fn prune_backups(data_dir: &Path, keep: usize) {
     }
 }
 
-fn load_install_info(config_path: &Path) -> Result<InstallInfo> {
+pub(crate) fn load_install_info(config_path: &Path) -> Result<InstallInfo> {
     let config_dir = config_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1204,62 +1014,6 @@ fn is_root() -> bool {
     {
         false
     }
-}
-
-fn service_unit_installed() -> bool {
-    Path::new(SYSTEM_UNIT_PATH).is_file()
-}
-
-#[cfg(unix)]
-fn system_user_exists() -> bool {
-    Command::new("id")
-        .args(["-u", SERVICE_NAME])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn system_user_exists() -> bool {
-    false
-}
-
-fn systemd_available() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new("/run/systemd/system").is_dir()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
-}
-
-fn service_is_active() -> bool {
-    if !systemd_available() {
-        return false;
-    }
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", SERVICE_NAME])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-fn systemctl_command(args: &[&str]) -> Command {
-    let mut command = Command::new("systemctl");
-    command.args(args);
-    command
-}
-
-fn run_checked(mut command: Command, description: &str) -> Result<()> {
-    let status = command
-        .status()
-        .with_context(|| format!("failed to execute {description}"))?;
-    if !status.success() {
-        bail!("{description} exited with {status}");
-    }
-    Ok(())
 }
 
 fn remove_leftovers(install_dir: &Path) {

@@ -11,7 +11,7 @@
 set -euo pipefail
 
 SERVICE_NAME="universal-proxy"
-SYSTEM_UNIT="/etc/systemd/system/${SERVICE_NAME}.service"
+LEGACY_UNIT="/etc/systemd/system/universal-proxy.service"
 PURGE=0
 YES=0
 INSTALL_DIR=""
@@ -52,8 +52,8 @@ Options:
   --data-dir <dir>      Override the data directory.
   -h, --help            Show this help.
 
-By default only the binary and systemd unit are removed. The configuration,
-traffic database, backups, and system user are kept.
+By default only the binary is removed. The configuration, traffic database,
+and backups are kept. A running background gateway is stopped first.
 EOF
 }
 
@@ -154,26 +154,22 @@ if [ "$YES" -eq 0 ]; then
     esac
 fi
 
-if [ -f "$SYSTEM_UNIT" ]; then
-    if [ -d /run/systemd/system ]; then
-        log "Stopping and disabling ${SERVICE_NAME}.service"
-        if ! systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1; then
-            if systemctl is-active --quiet "$SERVICE_NAME"; then
-                die "failed to stop ${SERVICE_NAME}.service; stop it manually and retry"
-            fi
-            warn "failed to disable ${SERVICE_NAME}.service"
-        fi
-    else
-        warn "${SYSTEM_UNIT} exists but systemd is not running"
-    fi
-    rm -f "$SYSTEM_UNIT"
-    if [ -d /run/systemd/system ]; then
-        systemctl daemon-reload || warn "systemctl daemon-reload failed"
-    fi
-    log "Removed ${SYSTEM_UNIT}"
+BINARY="${INSTALL_DIR}/upx"
+CONFIG_FILE="${CONFIG_DIR}/config.toml"
+if [ -x "$BINARY" ] && [ -f "$CONFIG_FILE" ]; then
+    log "Stopping the background gateway"
+    "$BINARY" stop --config "$CONFIG_FILE" \
+        || warn "failed to stop the background gateway; stop it manually"
 fi
 
-BINARY="${INSTALL_DIR}/upx"
+if [ -f "$LEGACY_UNIT" ]; then
+    warn "${LEGACY_UNIT} still exists; the gateway no longer uses systemd."
+    printf '  Remove it with:\n'
+    printf '    sudo systemctl disable --now %s\n' "$SERVICE_NAME"
+    printf '    sudo rm %s\n' "$LEGACY_UNIT"
+    printf '    sudo systemctl daemon-reload\n'
+fi
+
 if [ -f "$BINARY" ]; then
     rm -f "$BINARY"
     log "Removed ${BINARY}"
@@ -189,9 +185,6 @@ if [ "$PURGE" -eq 1 ]; then
     log "Removed ${CONFIG_DIR} and ${DATA_DIR}"
     if [ -d "/run/${SERVICE_NAME}" ]; then
         rm -rf "/run/${SERVICE_NAME}"
-    fi
-    if id -u "$SERVICE_NAME" >/dev/null 2>&1; then
-        warn "the ${SERVICE_NAME} system user was left in place; remove it with: userdel ${SERVICE_NAME}"
     fi
 else
     log "Configuration kept at ${CONFIG_DIR}"

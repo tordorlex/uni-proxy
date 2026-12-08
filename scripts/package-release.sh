@@ -9,7 +9,6 @@
 #   upx/
 #   ├── upx
 #   ├── config.toml
-#   ├── universal-proxy.service
 #   └── LICENSE
 
 set -euo pipefail
@@ -40,7 +39,7 @@ esac
     echo "binary not found: $BINARY" >&2
     exit 1
 }
-for required in deploy/config.toml deploy/universal-proxy.service LICENSE; do
+for required in deploy/config.toml LICENSE; do
     [ -f "$required" ] || {
         echo "missing release file: $required" >&2
         exit 1
@@ -64,10 +63,8 @@ case "$TARGET" in
         ;;
 esac
 cp deploy/config.toml "${STAGING}/upx/config.toml"
-cp deploy/universal-proxy.service "${STAGING}/upx/universal-proxy.service"
 cp LICENSE "${STAGING}/upx/LICENSE"
 chmod 0644 "${STAGING}/upx/config.toml" \
-    "${STAGING}/upx/universal-proxy.service" \
     "${STAGING}/upx/LICENSE"
 
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
