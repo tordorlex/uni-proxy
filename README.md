@@ -24,6 +24,109 @@
 | 配置热更新 | TOML 原子写入 + ArcSwap；白名单/安全策略立即生效 |
 | 日志 | tracing，text/json 两种格式，默认不记录请求体、响应体和 API Key |
 
+## 一键安装
+
+发布产物由 GitHub Actions 构建并托管在 GitHub Releases。安装脚本直接使用 `releases/latest/download` 与 `releases/download/<tag>` 固定地址，**不调用 GitHub API，也不需要 Token**。
+
+### 安装最新版本
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tordorlex/uni-proxy/main/install.sh | bash
+```
+
+### 安装指定版本
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tordorlex/uni-proxy/main/install.sh \
+  | bash -s -- --version v1.0.0
+```
+
+### 安装并注册 systemd 服务
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tordorlex/uni-proxy/main/install.sh \
+  | sudo bash -s -- --service
+```
+
+### 安装参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--version` | `latest` | 指定 Release Tag，接受 `v1.2.3` 或 `1.2.3` |
+| `--install-dir` | root: `/usr/local/bin`；普通用户: `~/.local/bin` | 二进制目录 |
+| `--config-dir` | root: `/etc/universal-proxy`；普通用户: `~/.config/universal-proxy` | 配置目录 |
+| `--data-dir` | root: `/var/lib/universal-proxy`；普通用户: `~/.local/share/universal-proxy` | 数据与备份目录 |
+| `--service` | `false` | 创建 `universal-proxy` 用户、安装并启动 systemd 服务；需要 Linux + root |
+| `--force` | `false` | 已安装相同版本时仍重新安装 |
+| `--base-url` | GitHub Releases | 镜像/私有分发源地址，也可设置 `UPX_RELEASES_URL` |
+| `--dry-run` | `false` | 只打印解析后的平台、版本、目录与下载地址 |
+
+安装脚本会依次完成：
+
+1. 检测 Linux/macOS 与 CPU 架构，映射到固定产物名（如 `upx-linux-amd64.tar.gz`）。
+2. 下载 `checksums.txt`，从中取出该产物的 SHA256；下载后强制校验。
+3. 解压到临时目录，执行 `upx --version` 验证产物可运行、版本与 Tag 一致。
+4. 备份旧二进制到 `<data-dir>/backups/`，再以同目录临时文件 + `rename` 原子替换。
+5. 仅在配置不存在时写入默认 `config.toml`；已有配置、流量数据库和历史备份永不覆盖。
+6. 使用 `--service` 时创建系统用户/目录、生成 systemd unit、`enable --now`，并等待网关健康检查。
+7. 健康检查失败时自动恢复旧二进制并重启服务。
+
+非 root 安装会把管理 Socket 放到数据目录（默认 `~/.local/share/universal-proxy/admin.sock`），不会尝试创建 `/run/universal-proxy`。
+
+安装完成后：
+
+```bash
+systemctl status universal-proxy
+journalctl -u universal-proxy -f
+upx status                 # 自动发现 /etc/universal-proxy/config.toml
+```
+
+### 升级、回退与卸载
+
+```bash
+# 检查是否有新版本（不下载二进制）
+upx update --check
+
+# 升级到最新版本；服务运行时自动停启并做健康检查
+sudo upx update
+
+# 安装/降级到指定版本
+sudo upx update --version v1.2.3
+
+# 查看与回退到本地备份
+sudo upx rollback --list
+sudo upx rollback
+
+# 卸载二进制与 systemd unit，保留配置和数据
+sudo upx uninstall
+
+# 同时删除配置、数据和备份
+sudo upx uninstall --purge
+```
+
+`upx update` 的流程是：下载并校验 → 备份当前版本 → 原子替换 → 重启服务 → 轮询 `/status` 校验新版本号。健康检查失败会自动恢复备份；备份最多保留 3 份，回退会消费最新的一份备份。
+
+### 服务管理命令
+
+```bash
+upx service start
+upx service stop
+upx service restart
+upx service status
+upx service logs -n 200 -f
+```
+
+服务日志统一交给 journald，不额外写日志文件。
+
+### 独立卸载脚本
+
+二进制损坏或已丢失时，可以直接使用仓库中的卸载脚本：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tordorlex/uni-proxy/main/scripts/uninstall.sh | sudo bash
+curl -fsSL .../scripts/uninstall.sh | sudo bash -s -- --purge --yes
+```
+
 ## 快速开始
 
 ### 1. 构建
@@ -240,9 +343,17 @@ upx traffic --period month --group-by protocol
 upx traffic --period all --target api.openai.com
 upx traffic --format json
 upx traffic --watch
+
+upx version
+upx update [--version v1.2.3] [--check] [--force] [--base-url URL]
+upx rollback [--list] [--yes]
+upx uninstall [--purge] [--yes]
+upx service start|stop|restart|status|logs [-n 200] [-f]
 ```
 
-`--config` 和 `--socket` 是全局参数，可以放在子命令前或后。
+`--config` 和 `--socket` 是全局参数，可以放在子命令前或后。未显式指定 `--config` 时，依次查找 `./config.toml`、`$XDG_CONFIG_HOME/universal-proxy/config.toml`、`/etc/universal-proxy/config.toml`，因此系统安装后直接执行 `sudo upx status` 即可。
+
+`update` / `rollback` / `uninstall` 会读取安装脚本写入的 `<config-dir>/install.toml` 来定位二进制、配置、数据目录；没有该文件时按当前可执行文件所在目录和当前用户推断。升级与回退的服务控制仅支持 Linux systemd。
 
 ### 流量查询
 
@@ -330,24 +441,32 @@ SSE 的协议归类：请求带 `Accept: text/event-stream` 时计入 `sse`，�
 
 ## 部署示例（systemd）
 
+仓库中的 [`deploy/universal-proxy.service`](deploy/universal-proxy.service) 就是 `install.sh --service` 使用的模板，默认路径与一键安装一致：
+
 ```ini
 [Unit]
-Description=Universal Proxy
+Description=Universal Proxy gateway
 After=network-online.target
+Wants=network-online.target
 
 [Service]
+Type=simple
 User=universal-proxy
 Group=universal-proxy
-ExecStart=/opt/universal-proxy/upx serve --config /opt/universal-proxy/config.toml
-Restart=on-failure
-RestartSec=2
-LimitNOFILE=65535
+ExecStart=/usr/local/bin/upx serve --config /etc/universal-proxy/config.toml
+WorkingDirectory=/var/lib/universal-proxy
 RuntimeDirectory=universal-proxy
 RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+LimitNOFILE=65535
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/opt/universal-proxy /run/universal-proxy
+ProtectHome=true
+ReadWritePaths=/etc/universal-proxy /var/lib/universal-proxy /run/universal-proxy
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
 WantedBy=multi-user.target
@@ -355,12 +474,78 @@ WantedBy=multi-user.target
 
 运行用户需要：
 
-- 可写 `/opt/universal-proxy/config.toml`（CLI 修改白名单时）。
-- 可写 `/opt/universal-proxy/data/`。
+- 读取 `/etc/universal-proxy/config.toml` 及 TLS 证书/私钥的权限。
+- 可写 `/var/lib/universal-proxy/`（流量数据库和备份）。
 - 可写管理 Socket 所在目录（默认 `/run/universal-proxy`，systemd 的 `RuntimeDirectory` 会创建）。
-- 读取 TLS 证书和私钥的权限。
+- 可写 `/etc/universal-proxy/` 与 `config.toml`：白名单热更新由服务进程原子写回。安装脚本把目录设为 `0770`、文件设为 `0660`，属主为 `root:universal-proxy`。
 
 `LimitNOFILE` 对 5000+ 并发长连接很重要。
+
+## 发布流程（维护者）
+
+### 支持平台
+
+| 操作系统 | CPU | Rust Target | 产物 |
+| --- | --- | --- | --- |
+| Linux | AMD64 | `x86_64-unknown-linux-musl` | `upx-linux-amd64.tar.gz` |
+| Linux | ARM64 | `aarch64-unknown-linux-musl` | `upx-linux-arm64.tar.gz` |
+| macOS | AMD64 | `x86_64-apple-darwin` | `upx-darwin-amd64.tar.gz` |
+| macOS | ARM64 | `aarch64-apple-darwin` | `upx-darwin-arm64.tar.gz` |
+
+Linux 使用 musl 静态链接，产物不依赖目标发行版的 glibc。当前**不发布 Windows 产物**：管理面完全基于 Unix Domain Socket，而现有实现尚未提供 Windows 命名管道/TCP 管理通道，直接编译会在 Unix Socket 代码处失败。在补齐 Windows 管理通道之前，不提供“能下载但不可管理”的半成品。
+
+### 触发发布
+
+1. 修改 `Cargo.toml` 的 `version`，提交并推送。
+2. 打 Tag 并推送：
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Tag 必须是 `vMAJOR.MINOR.PATCH`（可带 `-beta.1` 等预发布后缀），且与 `Cargo.toml` 版本一致；否则 `preflight` 直接失败。
+
+### Actions 流程
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) 按以下顺序执行：
+
+1. `preflight`：校验 Tag 格式、Tag 与 crate 版本一致。
+2. `test`：`cargo fmt --check`、`cargo clippy -D warnings`、`cargo test --all-targets --locked`。
+3. `build`：四个目标并行构建；Linux ARM64 通过 `cross` 在容器内交叉编译，macOS 在 `macos-latest` 上交叉编译两个架构。任一目标失败则整个发布终止。
+4. `package`：`scripts/package-release.sh` 生成固定名称的压缩包，内部结构为：
+
+```text
+upx/
+├── upx
+├── config.toml
+├── universal-proxy.service
+└── LICENSE
+```
+
+5. `publish`：先创建 **draft** Release，上传全部产物与 `checksums.txt`，确认 4 个平台产物都存在且压缩包内含 `upx/upx` 后，才把 draft 发布为正式版本。这一步保证不会出现“Release 已可见但缺少部分平台”的状态。
+
+Release 地址：
+
+```text
+https://github.com/tordorlex/uni-proxy/releases/latest/download/upx-linux-amd64.tar.gz
+https://github.com/tordorlex/uni-proxy/releases/download/v1.0.0/upx-linux-amd64.tar.gz
+https://github.com/tordorlex/uni-proxy/releases/download/v1.0.0/checksums.txt
+```
+
+### 本地打包
+
+```bash
+cargo build --release --target aarch64-apple-darwin
+./scripts/package-release.sh aarch64-apple-darwin \
+  target/aarch64-apple-darwin/release/upx dist
+```
+
+### 完整性与可信性
+
+- `checksums.txt` 使用 `sha256sum` 生成，格式为 `<sha256>  <文件名>`；安装脚本只接受该文件中与产物名精确匹配的条目。
+- SHA256 只能证明文件与清单一致，不能抵御仓库或发布账号被入侵。安全要求高的项目应额外启用 GitHub Artifact Attestations 或对 `checksums.txt` 做独立签名，并在安装脚本中校验签名。
+- Release 工作流默认 `contents: read`，只有 `publish` job 拥有 `contents: write`；构建使用 `--locked`，避免依赖漂移。
 
 ## 测试
 
@@ -368,6 +553,7 @@ WantedBy=multi-user.target
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
+./scripts/test-install.sh          # 安装脚本端到端测试（本地 HTTP 分发源）
 ```
 
 集成测试覆盖：
@@ -383,10 +569,24 @@ cargo fmt --all -- --check
 - 白名单拒绝、端口限制、SSRF 私网拒绝。
 - 白名单增删持久化与热更新、手工 `reload`。
 - 流量统计、实时指标、关闭时落盘。
+- 安装脚本：平台/架构识别、SHA256 失败拒绝、原子替换、配置保留、dry-run。
+- 生命周期命令：版本解析、Release URL、checksums 解析、备份列表、路径安全。
 
 ## 项目结构
 
 ```text
+project/
+├── .github/workflows/
+│   ├── ci.yml              # push/PR 格式、Clippy、测试
+│   └── release.yml         # Tag 触发的四平台构建与 Release
+├── deploy/
+│   ├── config.toml         # 安装脚本使用的默认配置
+│   └── universal-proxy.service
+├── scripts/
+│   ├── package-release.sh  # 生成固定名称的发布压缩包
+│   ├── test-install.sh     # 安装脚本端到端测试
+│   └── uninstall.sh        # 独立卸载脚本
+├── install.sh              # 一键安装入口
 src/
 ├── main.rs                 # 单二进制入口：serve 与 CLI 分发
 ├── lib.rs
@@ -411,6 +611,7 @@ src/
 │   └── server.rs           # Unix Socket HTTP 服务
 └── cli/
     ├── client.rs
+    ├── lifecycle.rs        # update / rollback / uninstall / systemd
     ├── status.rs
     ├── whitelist.rs
     └── traffic.rs
@@ -420,7 +621,7 @@ src/
 
 - 为满足「DNS 解析后校验、只用校验后的 IP 建连、TLS 仍使用原域名 SNI」这三个要求，上游连接没有直接使用 `hyper-rustls` 的默认 connector，而是实现了 `hyper-util` 自定义 connector + `tokio-rustls`；协议栈和连接池仍为 Hyper/hyper-util。
 - 原生 TLS 监听是可选的，不配置时由反向代理终止 TLS；管理面始终只走 Unix Socket。
-- 仓库已在 macOS arm64 上完成编译、Clippy、格式检查和完整测试；CI 配置了 Ubuntu 构建/测试，但本机未做 Linux 交叉编译。
+- 仓库已在 macOS arm64 上完成编译、Clippy、格式检查和完整测试；Release 工作流在 GitHub Actions 的 Ubuntu/macOS runner 上完成 Linux（musl）与 macOS 四目标构建。
 
 ## 已知限制
 
@@ -432,6 +633,7 @@ src/
 - 活跃连接数指正在代理的请求/流数量：普通 HTTP 在响应完成后释放，SSE/WS 持续到流结束。
 - `upx traffic --watch` 固定展示今日累计流量，忽略 `--period/--group-by/--target`。
 - 性能目标（30 MB 空闲内存、5000 长连接、P95 ≤ 2 ms）需要在实际 Linux 环境压测，本仓库尚未给出基准数据。
+- Windows 暂不发布：管理面依赖 Unix Domain Socket，尚未实现 Windows 命名管道/TCP 管理通道；在补齐之前不会发布不可管理的 Windows 产物。
 
 ## License
 

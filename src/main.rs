@@ -14,7 +14,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     if matches!(&cli.command, Command::Serve) {
-        return match run_serve(cli.config) {
+        return match run_serve(cli::resolve_config_path(cli.config)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("error: {error:#}");

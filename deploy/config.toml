@@ -1,0 +1,66 @@
+# Universal Proxy configuration installed by install.sh.
+#
+# This is the single source of truth for gateway configuration. Edit it and
+# run `systemctl restart universal-proxy` (or `upx reload` for hot-reloadable
+# settings). `upx update` and `upx uninstall` never overwrite this file.
+
+[server]
+host = "0.0.0.0"
+port = 8080
+# 0 lets Tokio choose the default number of worker threads.
+workers = 0
+# Set this when the gateway is behind a TLS-terminating reverse proxy.
+# public_base_url = "https://proxy.example.com"
+
+# Optional native TLS listener. If omitted, terminate TLS in a reverse proxy.
+# [server.tls]
+# cert = "/etc/universal-proxy/fullchain.pem"
+# key = "/etc/universal-proxy/privkey.pem"
+
+[management]
+# Unix domain socket for the management API. The systemd unit creates
+# /run/universal-proxy through RuntimeDirectory; user installs use their data
+# directory instead (install.sh rewrites this value).
+socket = "/run/universal-proxy/admin.sock"
+
+[proxy]
+http2 = true
+websocket = true
+max_connections = 10000
+# "rewrite" keeps redirects behind the proxy; "none" passes them through.
+redirect_policy = "rewrite"
+
+[security]
+allow_private_network = false
+verify_upstream_tls = true
+allowed_ports = [80, 443]
+
+[security.whitelist]
+enabled = true
+targets = [
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+]
+
+[timeouts]
+connect_secs = 10
+response_header_secs = 120
+body_idle_secs = 120
+sse_idle_secs = 300
+websocket_idle_secs = 3600
+
+[connection_pool]
+max_idle_per_host = 32
+idle_timeout_secs = 90
+max_upstream_hosts = 1024
+
+[traffic]
+enabled = true
+database = "/var/lib/universal-proxy/traffic.db"
+flush_interval_secs = 5
+retention_days = 90
+
+[logging]
+level = "info"
+format = "text"

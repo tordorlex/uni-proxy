@@ -1,4 +1,5 @@
 pub mod client;
+pub mod lifecycle;
 pub mod status;
 pub mod traffic;
 pub mod whitelist;
@@ -18,9 +19,10 @@ use client::{resolve_socket, AdminClient};
     about = "Universal Proxy gateway and management CLI"
 )]
 pub struct Cli {
-    /// Path to config.toml.
-    #[arg(short, long, global = true, default_value = "config.toml")]
-    pub config: PathBuf,
+    /// Path to config.toml. Defaults to ./config.toml, the per-user config
+    /// directory, then /etc/universal-proxy/config.toml.
+    #[arg(short, long, global = true)]
+    pub config: Option<PathBuf>,
 
     /// Override the management Unix socket path.
     #[arg(long, global = true)]
@@ -40,12 +42,22 @@ pub enum Command {
     Status,
     /// Reload config.toml.
     Reload,
+    /// Print the installed version.
+    Version,
     /// Configuration utilities.
     Config(ConfigArgs),
     /// Manage the target whitelist.
     Whitelist(WhitelistArgs),
     /// Query traffic usage.
     Traffic(traffic::TrafficArgs),
+    /// Upgrade to the latest release, or to a specific version.
+    Update(lifecycle::UpdateArgs),
+    /// Restore the previous release from the local backup.
+    Rollback(lifecycle::RollbackArgs),
+    /// Stop and remove an installed release.
+    Uninstall(lifecycle::UninstallArgs),
+    /// Control the systemd service.
+    Service(lifecycle::ServiceArgs),
 }
 
 #[derive(Debug, Args)]
@@ -98,12 +110,17 @@ pub async fn run(cli: Cli) -> Result<()> {
         socket,
         command,
     } = cli;
+    let config = resolve_config_path(config);
     match command {
         Command::Init(args) => init(&config, args),
         Command::Config(args) => match args.command {
             ConfigCommand::Validate => validate(&config),
         },
         Command::Serve => bail!("`upx serve` must be run by the main entry point"),
+        Command::Version => {
+            println!("upx {}", crate::VERSION);
+            Ok(())
+        }
         Command::Status => {
             let client = client(&config, socket.as_deref())?;
             status::show(&client).await
@@ -132,7 +149,36 @@ pub async fn run(cli: Cli) -> Result<()> {
             let client = client(&config, socket.as_deref())?;
             traffic::run(&client, args).await
         }
+        Command::Update(args) => lifecycle::update(&config, socket.as_deref(), args),
+        Command::Rollback(args) => lifecycle::rollback(&config, socket.as_deref(), args),
+        Command::Uninstall(args) => lifecycle::uninstall(&config, args),
+        Command::Service(args) => lifecycle::service(args),
     }
+}
+
+/// Resolve the config path for an installed binary as well as a checkout.
+pub fn resolve_config_path(config: Option<PathBuf>) -> PathBuf {
+    if let Some(config) = config {
+        return config;
+    }
+    let local = PathBuf::from("config.toml");
+    if local.is_file() {
+        return local;
+    }
+    let user = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|base| base.join("universal-proxy/config.toml"));
+    if let Some(user) = user {
+        if user.is_file() {
+            return user;
+        }
+    }
+    let system = PathBuf::from("/etc/universal-proxy/config.toml");
+    if system.is_file() {
+        return system;
+    }
+    local
 }
 
 fn client(config_path: &Path, socket: Option<&Path>) -> Result<AdminClient> {
