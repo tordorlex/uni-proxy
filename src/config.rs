@@ -22,6 +22,7 @@ pub struct Config {
     pub timeouts: TimeoutConfig,
     pub connection_pool: ConnectionPoolConfig,
     pub traffic: TrafficConfig,
+    pub plugins: PluginsConfig,
     pub logging: LoggingConfig,
 }
 
@@ -200,6 +201,17 @@ impl Default for TrafficConfig {
     }
 }
 
+/// Plugin activation state. Plugin code ships inside the `upx` binary; the
+/// config only records which plugins are installed and which ones are mounted.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginsConfig {
+    /// Plugin ids that have been installed. Installing does not mount routes.
+    pub installed: Vec<String>,
+    /// Installed plugin ids whose public routes are active.
+    pub enabled: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoggingConfig {
@@ -323,6 +335,8 @@ impl Config {
         if self.traffic.retention_days == 0 {
             bail!("traffic.retention_days must be greater than zero");
         }
+
+        crate::plugins::validate_config(&self.plugins).context("invalid plugin configuration")?;
 
         match self.logging.level.to_ascii_lowercase().as_str() {
             "trace" | "debug" | "info" | "warn" | "error" | "off" => {}

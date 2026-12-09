@@ -61,6 +61,12 @@ database = "/var/lib/universal-proxy/traffic.db"
 flush_interval_secs = 5
 retention_days = 90
 
+# Plugins are compiled into the binary. Install and enable them with:
+#   upx plugin install status-page && upx plugin enable status-page
+[plugins]
+installed = []
+enabled = []
+
 [logging]
 level = "info"
 format = "text"

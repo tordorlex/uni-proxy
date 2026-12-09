@@ -1,6 +1,7 @@
 pub mod client;
 pub mod daemon;
 pub mod lifecycle;
+pub mod plugin;
 pub mod status;
 pub mod traffic;
 pub mod whitelist;
@@ -57,6 +58,8 @@ pub enum Command {
     Whitelist(WhitelistArgs),
     /// Query traffic usage.
     Traffic(traffic::TrafficArgs),
+    /// Manage compiled-in plugins such as the public status page.
+    Plugin(plugin::PluginArgs),
     /// Upgrade to the latest release, or to a specific version.
     Update(lifecycle::UpdateArgs),
     /// Restore the previous release from the local backup.
@@ -167,6 +170,10 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Traffic(args) => {
             let client = client(&config, socket.as_deref())?;
             traffic::run(&client, args).await
+        }
+        Command::Plugin(args) => {
+            let client = client(&config, socket.as_deref())?;
+            plugin::run(&client, args).await
         }
         Command::Update(args) => {
             reject_socket(socket.as_deref(), "update")?;

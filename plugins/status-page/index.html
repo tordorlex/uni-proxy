@@ -1,0 +1,787 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%235eead4'/%3E%3Cpath d='M18 24h28M18 32h20M18 40h28' stroke='%2306121a' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E">
+  <title>Universal Proxy · 访问状态</title>
+  <style>
+    :root {
+      --bg: #060a12;
+      --panel: rgba(15, 23, 42, 0.68);
+      --panel-strong: rgba(15, 23, 42, 0.92);
+      --border: rgba(148, 163, 184, 0.14);
+      --border-strong: rgba(148, 163, 184, 0.24);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --faint: #64748b;
+      --accent: #5eead4;
+      --accent-soft: rgba(94, 234, 212, 0.12);
+      --indigo: #818cf8;
+      --good: #34d399;
+      --bad: #f87171;
+      --radius: 18px;
+      color-scheme: dark;
+    }
+    * { box-sizing: border-box; }
+    html, body { min-height: 100%; }
+    body {
+      margin: 0;
+      padding: 0 clamp(16px, 4vw, 48px) 40px;
+      color: var(--text);
+      background:
+        radial-gradient(900px 500px at 12% -10%, rgba(94, 234, 212, 0.14), transparent 60%),
+        radial-gradient(800px 480px at 88% 0%, rgba(129, 140, 248, 0.16), transparent 55%),
+        var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 15px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background-image:
+        linear-gradient(rgba(148, 163, 184, 0.035) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(148, 163, 184, 0.035) 1px, transparent 1px);
+      background-size: 48px 48px;
+      mask-image: radial-gradient(ellipse at 50% 0%, black 20%, transparent 75%);
+    }
+    .shell { position: relative; max-width: 1240px; margin: 0 auto; }
+    .hidden { display: none !important; }
+
+    .top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 26px 0 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .logo {
+      display: grid;
+      place-items: center;
+      width: 38px;
+      height: 38px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, rgba(94, 234, 212, 0.95), rgba(129, 140, 248, 0.95));
+      color: #06121a;
+      font-weight: 800;
+      font-size: 13px;
+      letter-spacing: 0.04em;
+      box-shadow: 0 8px 24px rgba(94, 234, 212, 0.22);
+    }
+    .brand-name { font-size: 15px; font-weight: 650; letter-spacing: 0.01em; }
+    .brand-tag { color: var(--faint); font-size: 12px; }
+    .state {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 7px 14px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.55);
+      color: var(--muted);
+      font-size: 12.5px;
+      white-space: nowrap;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--good);
+      box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.5);
+      animation: pulse 2.4s infinite;
+    }
+    body.is-offline .dot { background: var(--bad); animation: none; box-shadow: none; }
+    body.is-offline .state { color: #fca5a5; border-color: rgba(248, 113, 113, 0.3); }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.45); }
+      70% { box-shadow: 0 0 0 8px rgba(52, 211, 153, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+    }
+
+    .hero {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px;
+      flex-wrap: wrap;
+      padding: clamp(28px, 5vw, 52px) 0 30px;
+    }
+    .eyebrow {
+      margin: 0 0 10px;
+      color: var(--accent);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      letter-spacing: 0.22em;
+    }
+    h1 { margin: 0; font-size: clamp(30px, 5vw, 46px); line-height: 1.08; letter-spacing: -0.02em; }
+    .sub { max-width: 560px; margin: 12px 0 0; color: var(--muted); font-size: 14.5px; }
+    .hero-meta {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .hero-meta div {
+      min-width: 104px;
+      padding: 10px 14px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.42);
+      color: var(--faint);
+      font-size: 11.5px;
+      letter-spacing: 0.06em;
+    }
+    .hero-meta b {
+      display: block;
+      margin-top: 2px;
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: 0;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .offline {
+      margin-bottom: 18px;
+      padding: 12px 16px;
+      border: 1px solid rgba(248, 113, 113, 0.32);
+      border-radius: 12px;
+      background: rgba(127, 29, 29, 0.22);
+      color: #fecaca;
+      font-size: 13px;
+    }
+
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--panel);
+      box-shadow: 0 20px 60px rgba(2, 6, 23, 0.28);
+      backdrop-filter: blur(14px);
+    }
+    .kpi { padding: 20px 20px 18px; position: relative; overflow: hidden; }
+    .kpi::after {
+      content: "";
+      position: absolute;
+      width: 120px;
+      height: 120px;
+      right: -50px;
+      top: -60px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(94, 234, 212, 0.13), transparent 70%);
+    }
+    .kpi-label {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--muted);
+      font-size: 12px;
+      letter-spacing: 0.04em;
+    }
+    .kpi-label::before {
+      content: "";
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--accent);
+      opacity: 0.8;
+    }
+    .kpi-value {
+      margin-top: 12px;
+      font-size: clamp(24px, 2.5vw, 31px);
+      font-weight: 660;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .kpi-sub { margin-top: 7px; color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .card h2 { margin: 0; font-size: 14px; font-weight: 620; letter-spacing: 0.01em; }
+    .card h2 span { color: var(--faint); font-weight: 400; }
+    .chart-card { padding: 20px 20px 16px; min-height: 250px; display: flex; flex-direction: column; }
+    .chart-card canvas { width: 100%; height: 150px; flex: 1; min-height: 120px; margin-top: 14px; }
+    .chart-now {
+      color: var(--accent);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+    .hint { margin: 8px 0 0; color: var(--faint); font-size: 11.5px; }
+
+    .conn-card { padding: 20px; }
+    .conn-total {
+      color: var(--accent);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 22px;
+      font-variant-numeric: tabular-nums;
+    }
+    .conn-list { display: grid; gap: 14px; margin-top: 22px; }
+    .conn-row { display: grid; grid-template-columns: 78px 1fr 48px; align-items: center; gap: 10px; }
+    .conn-name { color: var(--muted); font-size: 12.5px; }
+    .conn-count { text-align: right; color: var(--text); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+    .track { height: 6px; border-radius: 99px; background: rgba(148, 163, 184, 0.1); overflow: hidden; }
+    .fill { height: 100%; width: 0; border-radius: inherit; transition: width 0.7s cubic-bezier(0.22, 1, 0.36, 1); }
+    .fill.http { background: linear-gradient(90deg, #5eead4, #2dd4bf); }
+    .fill.sse { background: linear-gradient(90deg, #818cf8, #6366f1); }
+    .fill.websocket { background: linear-gradient(90deg, #fbbf24, #f59e0b); }
+
+    .traffic-card { padding: 20px; }
+    .traffic-head { align-items: flex-end; flex-wrap: wrap; }
+    .periods { display: flex; flex-wrap: wrap; gap: 6px; }
+    .period {
+      appearance: none;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 6px 11px;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      transition: border-color 0.2s, color 0.2s, background 0.2s;
+    }
+    .period:hover { color: var(--text); border-color: var(--border-strong); }
+    .period.active {
+      color: #06201d;
+      background: linear-gradient(135deg, #5eead4, #2dd4bf);
+      border-color: transparent;
+      font-weight: 620;
+    }
+    .period:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .totals {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin: 18px 0;
+      padding: 14px 0;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+    .totals div { color: var(--faint); font-size: 11.5px; letter-spacing: 0.04em; }
+    .totals b {
+      display: block;
+      margin-top: 3px;
+      color: var(--text);
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      font-variant-numeric: tabular-nums;
+    }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 640px; }
+    th {
+      padding: 0 12px 10px;
+      color: var(--faint);
+      font-size: 10.5px;
+      font-weight: 500;
+      letter-spacing: 0.12em;
+      text-align: right;
+      white-space: nowrap;
+    }
+    th:first-child, th.target-col { text-align: left; }
+    th:first-child { padding-left: 0; width: 32px; }
+    td {
+      padding: 11px 12px;
+      border-top: 1px solid rgba(148, 163, 184, 0.08);
+      color: var(--muted);
+      font-size: 12.5px;
+      text-align: right;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    td:first-child { padding-left: 0; color: var(--faint); font-size: 11px; }
+    td.target {
+      max-width: 280px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      text-align: left;
+    }
+    tr:hover td { background: rgba(148, 163, 184, 0.035); }
+    td.share { min-width: 150px; }
+    .share-wrap { display: flex; align-items: center; justify-content: flex-end; gap: 9px; }
+    .share-track { width: 84px; height: 5px; border-radius: 99px; background: rgba(148, 163, 184, 0.1); overflow: hidden; }
+    .share-bar { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #5eead4, #818cf8); }
+    .share-label { width: 44px; text-align: right; color: var(--faint); font-size: 11px; }
+    .empty { padding: 34px 0 22px; color: var(--faint); font-size: 13px; text-align: center; }
+
+    footer {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-top: 30px;
+      padding-top: 18px;
+      border-top: 1px solid rgba(148, 163, 184, 0.1);
+      color: var(--faint);
+      font-size: 11.5px;
+    }
+    footer code { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    @media (max-width: 900px) {
+      .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (max-width: 560px) {
+      body { padding-inline: 14px; }
+      .top { padding-top: 18px; }
+      .hero { padding-top: 26px; }
+      .kpis { grid-template-columns: minmax(0, 1fr); }
+      .totals { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 14px; }
+      .brand-tag { display: none; }
+      .conn-row { grid-template-columns: 70px 1fr 42px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * { animation: none !important; transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="top">
+      <div class="brand">
+        <div class="logo">UPX</div>
+        <div>
+          <div class="brand-name">Universal Proxy</div>
+          <div class="brand-tag">public status</div>
+        </div>
+      </div>
+      <div class="state"><span class="dot"></span><span id="state-text">连接中</span></div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div>
+          <p class="eyebrow">PUBLIC STATUS</p>
+          <h1>访问状态</h1>
+          <p class="sub">实时展示该代理网关的请求、带宽与连接数据。页面为只读公开视图，不包含请求内容或凭据。</p>
+        </div>
+        <div class="hero-meta">
+          <div>版本<b id="version">—</b></div>
+          <div>已运行<b id="uptime">—</b></div>
+          <div>刷新<b>3 秒</b></div>
+        </div>
+      </section>
+
+      <div id="offline" class="offline hidden">状态接口暂时不可用，页面会自动重试。若刚启用插件，请等待数秒。</div>
+
+      <section class="kpis">
+        <article class="card kpi">
+          <div class="kpi-label">累计流量</div>
+          <div class="kpi-value" id="total-traffic">—</div>
+          <div class="kpi-sub" id="total-traffic-sub">—</div>
+        </article>
+        <article class="card kpi">
+          <div class="kpi-label">请求总数</div>
+          <div class="kpi-value" id="requests-total">—</div>
+          <div class="kpi-sub" id="requests-rate">—</div>
+        </article>
+        <article class="card kpi">
+          <div class="kpi-label">活跃连接</div>
+          <div class="kpi-value" id="active-total">—</div>
+          <div class="kpi-sub" id="active-sub">HTTP 0 · SSE 0 · WS 0</div>
+        </article>
+        <article class="card kpi">
+          <div class="kpi-label">实时速率</div>
+          <div class="kpi-value" id="rate-kpi">—</div>
+          <div class="kpi-sub">最近 3 分钟趋势</div>
+        </article>
+      </section>
+
+      <section class="grid">
+        <article class="card chart-card">
+          <div class="card-head">
+            <h2>请求速率 <span>/ 每秒</span></h2>
+            <span class="chart-now" id="rate-now">0 req/s</span>
+          </div>
+          <canvas id="rate-chart" aria-label="请求速率趋势"></canvas>
+          <p class="hint">每 3 秒采样一次，保留最近 60 个采样点。</p>
+        </article>
+        <article class="card conn-card">
+          <div class="card-head">
+            <h2>活跃连接</h2>
+            <span class="conn-total" id="active-total-2">0</span>
+          </div>
+          <div class="conn-list">
+            <div class="conn-row">
+              <span class="conn-name">HTTP</span>
+              <span class="track"><span class="fill http" id="bar-http"></span></span>
+              <span class="conn-count" id="active-http">0</span>
+            </div>
+            <div class="conn-row">
+              <span class="conn-name">SSE</span>
+              <span class="track"><span class="fill sse" id="bar-sse"></span></span>
+              <span class="conn-count" id="active-sse">0</span>
+            </div>
+            <div class="conn-row">
+              <span class="conn-name">WebSocket</span>
+              <span class="track"><span class="fill websocket" id="bar-websocket"></span></span>
+              <span class="conn-count" id="active-websocket">0</span>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <section class="card traffic-card">
+        <div class="card-head traffic-head">
+          <div>
+            <h2>历史流量</h2>
+            <p class="hint" id="traffic-note">加载中…</p>
+          </div>
+          <nav class="periods" aria-label="统计周期">
+            <button class="period active" data-period="today">今日</button>
+            <button class="period" data-period="month">本月</button>
+            <button class="period" data-period="24h">24 小时</button>
+            <button class="period" data-period="7d">7 天</button>
+            <button class="period" data-period="30d">30 天</button>
+            <button class="period" data-period="all">全部</button>
+          </nav>
+        </div>
+
+        <div class="totals">
+          <div>总流量<b id="period-total">—</b></div>
+          <div>请求数<b id="period-requests">—</b></div>
+          <div>上传<b id="period-upload">—</b></div>
+          <div>下载<b id="period-download">—</b></div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th class="target-col">目标</th>
+                <th>请求</th>
+                <th>上传</th>
+                <th>下载</th>
+                <th>总流量</th>
+                <th>占比</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+          <div class="empty hidden" id="empty">该时间段暂无流量记录</div>
+        </div>
+        <p class="hint hidden" id="truncated">仅展示流量最高的 50 个目标。</p>
+      </section>
+    </main>
+
+    <footer>
+      <span>Universal Proxy <span id="foot-version"></span> · 公开只读状态页</span>
+      <span>数据来源：网关实时计数 + 本地 SQLite 聚合 · <code id="foot-path">/_upx/status</code></span>
+    </footer>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const base = (location.pathname.replace(/\/+$/, "") || "") + "/api";
+      const API = base;
+      const $ = (id) => document.getElementById(id);
+      const numberFormat = new Intl.NumberFormat("zh-CN");
+      const PERIOD_LABELS = {
+        today: "今日",
+        month: "本月",
+        "1h": "1 小时",
+        "24h": "24 小时",
+        "7d": "7 天",
+        "30d": "30 天",
+        all: "全部",
+      };
+      const state = { period: "today", online: null, rates: [] };
+
+      function fmtNumber(value) {
+        return numberFormat.format(Number(value) || 0);
+      }
+
+      function fmtBytes(value) {
+        let bytes = Number(value) || 0;
+        const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+        let index = 0;
+        while (bytes >= 1024 && index < units.length - 1) {
+          bytes /= 1024;
+          index += 1;
+        }
+        const digits = index === 0 ? 0 : index === 1 ? 1 : 2;
+        return bytes.toFixed(digits) + " " + units[index];
+      }
+
+      function fmtDuration(totalSeconds) {
+        let seconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+        const days = Math.floor(seconds / 86400);
+        seconds %= 86400;
+        const hours = Math.floor(seconds / 3600);
+        seconds %= 3600;
+        const minutes = Math.floor(seconds / 60);
+        seconds %= 60;
+        if (days > 0) return days + " 天 " + hours + " 小时";
+        if (hours > 0) return hours + " 小时 " + minutes + " 分";
+        if (minutes > 0) return minutes + " 分 " + seconds + " 秒";
+        return seconds + " 秒";
+      }
+
+      function fmtRate(value) {
+        const rate = Number(value) || 0;
+        return rate.toFixed(rate >= 100 ? 0 : rate >= 10 ? 1 : 2) + " req/s";
+      }
+
+      function setText(id, value) {
+        const node = $(id);
+        if (node) node.textContent = value;
+      }
+
+      async function getJSON(path) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+          const response = await fetch(path, {
+            cache: "no-store",
+            signal: controller.signal,
+            headers: { Accept: "application/json" },
+          });
+          if (!response.ok) throw new Error("HTTP " + response.status);
+          return await response.json();
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      function setOnline(online) {
+        if (state.online === online) return;
+        state.online = online;
+        document.body.classList.toggle("is-offline", !online);
+        setText("state-text", online ? "运行中" : "连接中断");
+        $("offline").classList.toggle("hidden", online);
+      }
+
+      function updateConnectionBars(data) {
+        const total = Math.max(Number(data.active_connections) || 0, 1);
+        ["http", "sse", "websocket"].forEach((key) => {
+          const value = Number(data["active_" + key]) || 0;
+          const bar = $("bar-" + key);
+          if (bar) bar.style.width = Math.min(100, (value / total) * 100) + "%";
+          setText("active-" + key, fmtNumber(value));
+        });
+        setText("active-sub", "HTTP " + fmtNumber(data.active_http) + " · SSE " +
+          fmtNumber(data.active_sse) + " · WS " + fmtNumber(data.active_websocket));
+      }
+
+      async function refreshLive() {
+        try {
+          const data = await getJSON(API + "/live");
+          setOnline(true);
+          setText("version", "v" + data.version);
+          setText("foot-version", "v" + data.version);
+          setText("uptime", fmtDuration(data.uptime_secs));
+          setText("total-traffic", fmtBytes(data.upload_bytes_total + data.download_bytes_total));
+          setText("total-traffic-sub", "↑ " + fmtBytes(data.upload_bytes_total) +
+            "  ↓ " + fmtBytes(data.download_bytes_total));
+          setText("requests-total", fmtNumber(data.requests_total));
+          setText("requests-rate", "实时 " + fmtRate(data.requests_per_sec));
+          setText("active-total", fmtNumber(data.active_connections));
+          setText("active-total-2", fmtNumber(data.active_connections));
+          setText("rate-kpi", fmtRate(data.requests_per_sec));
+          setText("rate-now", fmtRate(data.requests_per_sec));
+          updateConnectionBars(data);
+
+          state.rates.push(Math.max(0, Number(data.requests_per_sec) || 0));
+          if (state.rates.length > 60) state.rates.shift();
+          drawChart();
+        } catch (error) {
+          setOnline(false);
+        }
+      }
+
+      function renderRows(rows, periodTotal) {
+        const tbody = $("rows");
+        tbody.replaceChildren();
+        const max = Math.max.apply(null, rows.map((row) => Number(row.total_bytes) || 0).concat([1]));
+        rows.forEach((row, index) => {
+          const tr = document.createElement("tr");
+          const values = [
+            String(index + 1),
+            row.key,
+            fmtNumber(row.requests),
+            fmtBytes(row.upload_bytes),
+            fmtBytes(row.download_bytes),
+            fmtBytes(row.total_bytes),
+          ];
+          values.forEach((text, cellIndex) => {
+            const td = document.createElement("td");
+            td.textContent = text;
+            if (cellIndex === 1) td.className = "target";
+            tr.appendChild(td);
+          });
+
+          const share = document.createElement("td");
+          share.className = "share";
+          const wrap = document.createElement("span");
+          wrap.className = "share-wrap";
+          const track = document.createElement("span");
+          track.className = "share-track";
+          const bar = document.createElement("span");
+          bar.className = "share-bar";
+          bar.style.width = Math.max(2, (Number(row.total_bytes) / max) * 100).toFixed(1) + "%";
+          track.appendChild(bar);
+          const label = document.createElement("span");
+          label.className = "share-label";
+          const ratio = periodTotal > 0 ? (Number(row.total_bytes) / periodTotal) * 100 : 0;
+          label.textContent = ratio.toFixed(1) + "%";
+          wrap.append(track, label);
+          share.appendChild(wrap);
+          tr.appendChild(share);
+          tbody.appendChild(tr);
+        });
+        $("empty").classList.toggle("hidden", rows.length > 0);
+      }
+
+      async function refreshTraffic() {
+        try {
+          const data = await getJSON(API + "/traffic?period=" + encodeURIComponent(state.period) +
+            "&group_by=target&limit=50");
+          setOnline(true);
+          const label = PERIOD_LABELS[data.period] || data.period;
+          const note = $("traffic-note");
+
+          if (!data.persistence) {
+            note.textContent = "未启用流量持久化（traffic.enabled = false），仅展示本次运行指标。";
+          } else {
+            const updated = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+            note.textContent = "按目标聚合 · " + label + " · 更新于 " + updated;
+          }
+
+          if (!data.report) {
+            ["period-total", "period-requests", "period-upload", "period-download"].forEach((id) => setText(id, "—"));
+            renderRows([], 0);
+            $("truncated").classList.add("hidden");
+            return;
+          }
+
+          const report = data.report;
+          setText("period-total", fmtBytes(report.totals.total_bytes));
+          setText("period-requests", fmtNumber(report.totals.requests));
+          setText("period-upload", fmtBytes(report.totals.upload_bytes));
+          setText("period-download", fmtBytes(report.totals.download_bytes));
+          renderRows(report.rows, report.totals.total_bytes);
+          $("truncated").classList.toggle("hidden", !data.truncated);
+        } catch (error) {
+          $("traffic-note").textContent = "历史流量暂时不可用，将在下次刷新时重试。";
+        }
+      }
+
+      function drawChart() {
+        const canvas = $("rate-chart");
+        const width = canvas.clientWidth;
+        const height = canvas.clientHeight;
+        if (!width || !height) return;
+        const ratio = Math.min(window.devicePixelRatio || 1, 2);
+        if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
+          canvas.width = Math.round(width * ratio);
+          canvas.height = Math.round(height * ratio);
+        }
+        const context = canvas.getContext("2d");
+        context.setTransform(ratio, 0, 0, ratio, 0, 0);
+        context.clearRect(0, 0, width, height);
+
+        context.strokeStyle = "rgba(148, 163, 184, 0.12)";
+        context.lineWidth = 1;
+        for (let index = 1; index <= 3; index += 1) {
+          const y = (height * index) / 4;
+          context.beginPath();
+          context.moveTo(0, y);
+          context.lineTo(width, y);
+          context.stroke();
+        }
+
+        const data = state.rates.length ? state.rates : [0];
+        const dataMax = Math.max.apply(null, data.concat([1]));
+        const scaleMax = dataMax * 1.25;
+        const step = data.length > 1 ? width / (data.length - 1) : width;
+        const points = data.map((value, index) => [
+          Math.min(width, index * step),
+          height - 6 - (value / scaleMax) * (height - 18),
+        ]);
+
+        const gradient = context.createLinearGradient(0, 0, 0, height);
+        gradient.addColorStop(0, "rgba(94, 234, 212, 0.18)");
+        gradient.addColorStop(1, "rgba(94, 234, 212, 0)");
+        context.beginPath();
+        context.moveTo(0, height);
+        points.forEach(([x, y]) => context.lineTo(x, y));
+        context.lineTo(width, height);
+        context.closePath();
+        context.fillStyle = gradient;
+        context.fill();
+
+        context.beginPath();
+        points.forEach(([x, y], index) => {
+          if (index === 0) context.moveTo(x, y);
+          else context.lineTo(x, y);
+        });
+        context.strokeStyle = "#5eead4";
+        context.lineWidth = 2;
+        context.lineJoin = "round";
+        context.lineCap = "round";
+        context.stroke();
+
+        const last = points[points.length - 1];
+        context.beginPath();
+        context.arc(last[0], last[1], 3.2, 0, Math.PI * 2);
+        context.fillStyle = "#5eead4";
+        context.fill();
+
+        context.fillStyle = "rgba(148, 163, 184, 0.75)";
+        context.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+        context.fillText(fmtRate(dataMax), 0, 12);
+      }
+
+      document.querySelectorAll(".period").forEach((button) => {
+        button.addEventListener("click", () => {
+          document.querySelectorAll(".period").forEach((other) => {
+            other.classList.toggle("active", other === button);
+          });
+          state.period = button.dataset.period;
+          refreshTraffic();
+        });
+      });
+
+      window.addEventListener("resize", drawChart);
+      setText("foot-path", (base.replace(/\/api$/, "") || "/_upx/status"));
+      refreshLive();
+      refreshTraffic();
+      setInterval(refreshLive, 3000);
+      setInterval(refreshTraffic, 20000);
+    })();
+  </script>
+</body>
+</html>

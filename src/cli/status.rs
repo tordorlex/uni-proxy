@@ -43,6 +43,10 @@ pub async fn show(client: &AdminClient) -> Result<()> {
             "disabled"
         }
     );
+    println!(
+        "  Plugins           {} enabled / {} installed",
+        status.plugins_enabled, status.plugins_installed
+    );
     println!();
     println!(
         "  Active connections {} (HTTP {}, SSE {}, WebSocket {})",

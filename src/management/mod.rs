@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::gateway::target::Target;
 use crate::gateway::AppState;
+use crate::plugins::PluginListResponse;
 use crate::security::whitelist::TargetPattern;
 use crate::security::SecurityPolicy;
 use crate::traffic::storage::GroupBy;
@@ -30,6 +31,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/whitelist/check", post(check_whitelist))
         .route("/traffic", get(traffic_query))
         .route("/traffic/live", get(traffic_live))
+        .route("/plugins", get(list_plugins))
+        .route("/plugins/install", post(install_plugin))
+        .route("/plugins/enable", post(enable_plugin))
+        .route("/plugins/disable", post(disable_plugin))
+        .route("/plugins/uninstall", post(uninstall_plugin))
         .with_state(state)
 }
 
@@ -47,6 +53,10 @@ pub struct StatusResponse {
     pub whitelist_rules: usize,
     pub traffic_persistence: bool,
     pub tls_enabled: bool,
+    #[serde(default)]
+    pub plugins_installed: usize,
+    #[serde(default)]
+    pub plugins_enabled: usize,
     pub connections: ConnectionStatus,
     pub requests_total: u64,
     pub upload_bytes_total: u64,
@@ -110,6 +120,11 @@ pub struct CheckRequest {
     pub target: String,
     #[serde(default)]
     pub port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PluginChange {
+    pub id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +199,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
     let security = state.current_security();
     let gauges = state.traffic.gauges();
     let (upload, download, requests) = state.traffic.collector.totals();
+    let (plugins_installed, plugins_enabled) = state.plugins.counts();
     Json(StatusResponse {
         status: "running".to_string(),
         version: crate::VERSION.to_string(),
@@ -197,6 +213,8 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
         whitelist_rules: security.whitelist.patterns().len(),
         traffic_persistence: state.traffic.persistence_enabled(),
         tls_enabled: cfg.server.tls.is_some(),
+        plugins_installed,
+        plugins_enabled,
         connections: ConnectionStatus {
             total: gauges.total,
             http: gauges.http,
@@ -215,6 +233,9 @@ async fn reload(State(state): State<Arc<AppState>>) -> Result<Json<ReloadRespons
     let security = SecurityPolicy::from_config(&config)
         .map_err(|error| ApiError::bad_request(format!("invalid security policy: {error}")))?;
     let rules = security.whitelist.patterns().len();
+    state.plugins.apply(&config.plugins).map_err(|error| {
+        ApiError::bad_request(format!("invalid plugin configuration: {error:#}"))
+    })?;
     state.config.replace(config);
     state.security.replace(security);
     tracing::info!(whitelist_rules = rules, "configuration reloaded");
@@ -377,6 +398,163 @@ async fn traffic_live(State(state): State<Arc<AppState>>) -> Json<LiveResponse> 
     })
 }
 
+async fn list_plugins(State(state): State<Arc<AppState>>) -> Json<PluginListResponse> {
+    let config = state.current_config();
+    Json(state.plugins.list_response(&config))
+}
+
+async fn install_plugin(
+    State(state): State<Arc<AppState>>,
+    Json(change): Json<PluginChange>,
+) -> Result<Json<PluginListResponse>, ApiError> {
+    let id = plugin_id(change)?;
+    ensure_known_plugin(&state, &id)?;
+    let response = mutate_plugins(&state, |config| {
+        if config
+            .plugins
+            .installed
+            .iter()
+            .any(|existing| existing == &id)
+        {
+            return Err(ApiError::conflict(format!(
+                "plugin {id} is already installed"
+            )));
+        }
+        config.plugins.installed.push(id.clone());
+        Ok(())
+    })
+    .await?;
+    tracing::info!(plugin = %id, "plugin installed");
+    Ok(response)
+}
+
+async fn enable_plugin(
+    State(state): State<Arc<AppState>>,
+    Json(change): Json<PluginChange>,
+) -> Result<Json<PluginListResponse>, ApiError> {
+    let id = plugin_id(change)?;
+    ensure_known_plugin(&state, &id)?;
+    let response = mutate_plugins(&state, |config| {
+        if !config
+            .plugins
+            .installed
+            .iter()
+            .any(|existing| existing == &id)
+        {
+            return Err(ApiError::conflict(format!(
+                "plugin {id} is not installed; run `upx plugin install {id}` first"
+            )));
+        }
+        if config
+            .plugins
+            .enabled
+            .iter()
+            .any(|existing| existing == &id)
+        {
+            return Err(ApiError::conflict(format!(
+                "plugin {id} is already enabled"
+            )));
+        }
+        config.plugins.enabled.push(id.clone());
+        Ok(())
+    })
+    .await?;
+    tracing::info!(plugin = %id, "plugin enabled");
+    Ok(response)
+}
+
+async fn disable_plugin(
+    State(state): State<Arc<AppState>>,
+    Json(change): Json<PluginChange>,
+) -> Result<Json<PluginListResponse>, ApiError> {
+    let id = plugin_id(change)?;
+    ensure_known_plugin(&state, &id)?;
+    let response = mutate_plugins(&state, |config| {
+        if !config
+            .plugins
+            .enabled
+            .iter()
+            .any(|existing| existing == &id)
+        {
+            return Err(ApiError::conflict(format!("plugin {id} is not enabled")));
+        }
+        config.plugins.enabled.retain(|existing| existing != &id);
+        Ok(())
+    })
+    .await?;
+    tracing::info!(plugin = %id, "plugin disabled");
+    Ok(response)
+}
+
+async fn uninstall_plugin(
+    State(state): State<Arc<AppState>>,
+    Json(change): Json<PluginChange>,
+) -> Result<Json<PluginListResponse>, ApiError> {
+    let id = plugin_id(change)?;
+    ensure_known_plugin(&state, &id)?;
+    let response = mutate_plugins(&state, |config| {
+        if !config
+            .plugins
+            .installed
+            .iter()
+            .any(|existing| existing == &id)
+        {
+            return Err(ApiError::conflict(format!("plugin {id} is not installed")));
+        }
+        config.plugins.enabled.retain(|existing| existing != &id);
+        config.plugins.installed.retain(|existing| existing != &id);
+        Ok(())
+    })
+    .await?;
+    tracing::info!(plugin = %id, "plugin uninstalled");
+    Ok(response)
+}
+
+fn plugin_id(change: PluginChange) -> Result<String, ApiError> {
+    let id = change.id.trim().to_string();
+    if id.is_empty() {
+        return Err(ApiError::bad_request("plugin id must not be empty"));
+    }
+    Ok(id)
+}
+
+fn ensure_known_plugin(state: &AppState, id: &str) -> Result<(), ApiError> {
+    if state.plugins.has(id) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found(format!(
+            "unknown plugin {id:?}; run `upx plugin list` to see available plugins"
+        )))
+    }
+}
+
+async fn mutate_plugins<F>(
+    state: &Arc<AppState>,
+    mutate: F,
+) -> Result<Json<PluginListResponse>, ApiError>
+where
+    F: FnOnce(&mut Config) -> Result<(), ApiError>,
+{
+    let _guard = state.config_write_lock.lock().await;
+    let mut config = load_config(state).await?;
+    mutate(&mut config)?;
+    config
+        .validate()
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+
+    // Persist first; applying afterwards cannot fail for a config that just
+    // passed validation, and a persisted state survives a gateway restart.
+    save_config(state, &config).await?;
+    state
+        .plugins
+        .apply(&config.plugins)
+        .map_err(|error| ApiError::internal(format!("failed to apply plugin state: {error}")))?;
+    state.config.replace(config);
+
+    let current = state.current_config();
+    Ok(Json(state.plugins.list_response(&current)))
+}
+
 fn whitelist_response(security: &SecurityPolicy) -> WhitelistResponse {
     let targets = security
         .whitelist
@@ -409,7 +587,7 @@ async fn load_config(state: &AppState) -> Result<Config, ApiError> {
     tokio::task::spawn_blocking(move || Config::load(&path))
         .await
         .map_err(|error| ApiError::internal(format!("config load task failed: {error}")))?
-        .map_err(|error| ApiError::bad_request(error.to_string()))
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))
 }
 
 async fn save_config(state: &AppState, config: &Config) -> Result<(), ApiError> {

@@ -1,0 +1,5 @@
+id = "status-page"
+name = "Public Status Page"
+version = "1.0.0"
+description = "Read-only public dashboard with live metrics and historical traffic usage."
+mount = "/_upx/status"

@@ -9,6 +9,7 @@ pub mod config;
 pub mod error;
 pub mod gateway;
 pub mod management;
+pub mod plugins;
 pub mod security;
 pub mod traffic;
 

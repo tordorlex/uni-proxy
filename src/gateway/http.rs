@@ -14,6 +14,7 @@ use crate::gateway::headers;
 use crate::gateway::target::Target;
 use crate::gateway::websocket;
 use crate::gateway::AppState;
+use crate::plugins::DispatchOutcome;
 use crate::traffic::counter::Protocol;
 use crate::traffic::stream::CountingBody;
 
@@ -24,6 +25,14 @@ pub fn router(state: Arc<AppState>) -> Router {
 async fn handle(State(state): State<Arc<AppState>>, req: Request<AxumBody>) -> Response<AxumBody> {
     let method = req.method().clone();
     let started = Instant::now();
+
+    // Enabled plugins own their public path prefixes and are dispatched before
+    // proxy target parsing, so plugin traffic is never counted as proxy usage.
+    let req = match state.plugins.dispatch(state.clone(), req).await {
+        DispatchOutcome::Handled(response) => return response,
+        DispatchOutcome::Pass(req) => req,
+    };
+
     let target_for_log = req
         .uri()
         .path_and_query()

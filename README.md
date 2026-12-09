@@ -6,7 +6,7 @@
 
 - `upx serve`：前台运行网关服务端，负责协议转发、白名单/SSRF 安全控制、流量统计。
 - `upx start|stop|restart`：由 CLI 自己维护后台网关进程（不经 systemd），pid 与日志写入数据目录。
-- `upx status|reload|whitelist|traffic|init|config`：本地管理 CLI，通过 Unix Domain Socket 调用网关管理接口。
+- `upx status|reload|whitelist|traffic|plugin|init|config`：本地管理 CLI，通过 Unix Domain Socket 调用网关管理接口。
 
 配置唯一持久化在 `config.toml`，不依赖外部数据库或缓存服务。
 
@@ -21,6 +21,7 @@
 | 目标白名单 | 精确域名、`*.` 子域通配、`host:port`、IPv4/IPv6；支持 CLI 热更新 |
 | SSRF 防护 | 拒绝内网/回环/链路本地/保留地址；DNS 解析后校验；连接使用校验后的 IP；TLS SNI 保留原域名 |
 | 流量统计 | 原子计数器 + 分钟聚合 + 后台批量写入 SQLite（WAL） |
+| 插件系统 | 编译期插件目录 + ArcSwap 热插拔；内置公开状态页（HTML）与流量 JSON API |
 | 管理接口 | Unix Domain Socket 上的 HTTP JSON API，文件权限 `0600` |
 | 配置热更新 | TOML 原子写入 + ArcSwap；白名单/安全策略立即生效 |
 | 日志 | tracing，text/json 两种格式，默认不记录请求体、响应体和 API Key |
@@ -206,6 +207,17 @@ client = OpenAI(
 )
 ```
 
+### 5. 启用公开状态页（插件）
+
+```bash
+./target/release/upx plugin list
+./target/release/upx plugin install status-page
+./target/release/upx plugin enable status-page
+# 打开 http://127.0.0.1:18080/_upx/status
+```
+
+安装和启用都通过管理 Socket 完成，不需要重启网关。完整的插件说明、公开 API 与二次开发方式见 [插件与公开状态页](#插件与公开状态页)。
+
 ## 网关侧 TLS（可选）
 
 设计稿的示例使用 `https://proxy.example.com`，但原始配置没有证书字段。本实现增加了可选的 `[server.tls]`：
@@ -320,6 +332,8 @@ targets = [
 | `traffic.database` | `./data/traffic.db` | SQLite 文件 |
 | `traffic.flush_interval_secs` | `5` | 内存计数批量落盘周期 |
 | `traffic.retention_days` | `90` | 数据保留天数 |
+| `plugins.installed` | `[]` | 已安装的内置插件 ID（`upx plugin install` 写入） |
+| `plugins.enabled` | `[]` | 已启用的插件 ID，必须同时出现在 `installed` 中；启用后立即挂载公网路由 |
 | `logging.level` | `info` | `trace/debug/info/warn/error/off`；可被 `RUST_LOG` 覆盖 |
 | `logging.format` | `text` | `text` 或 `json` |
 
@@ -348,6 +362,12 @@ upx traffic --period month --group-by protocol
 upx traffic --period all --target api.openai.com
 upx traffic --format json
 upx traffic --watch
+
+upx plugin list [--format table|json]
+upx plugin install status-page
+upx plugin enable status-page
+upx plugin disable status-page
+upx plugin uninstall status-page
 
 upx version
 upx update [--version v1.2.3] [--check] [--force] [--base-url URL]
@@ -398,6 +418,11 @@ Socket 默认：
 | `POST` | `/whitelist/check` | 检查目标，Body `{"target":"...","port":443}` |
 | `GET` | `/traffic` | 历史聚合，查询参数 `period`、`group_by`、`target` |
 | `GET` | `/traffic/live` | 实时计数与连接 gauge |
+| `GET` | `/plugins` | 内置插件列表、安装/启用状态与公网 URL |
+| `POST` | `/plugins/install` | 安装插件，Body `{"id":"status-page"}` |
+| `POST` | `/plugins/enable` | 启用插件并立即挂载路由，Body `{"id":"status-page"}` |
+| `POST` | `/plugins/disable` | 热下线插件，Body `{"id":"status-page"}` |
+| `POST` | `/plugins/uninstall` | 关闭并卸载插件，Body `{"id":"status-page"}` |
 
 可直接用 `curl --unix-socket` 调试：
 
@@ -419,7 +444,7 @@ CLI 不直接修改数据库或运行中的配置，所有修改都通过管理�
 - 配置写入使用临时文件加原子重命名，避免写一半损坏文件。
 - 通过 CLI 修改会重新序列化 TOML，**原有注释和排版会丢失**；需要保留注释时请手工编辑后执行 `upx reload`。
 
-即时生效：白名单、`allowed_ports`、`allow_private_network`、`verify_upstream_tls`、请求/空闲超时、重定向策略、`proxy.http2`（仅影响新上游 TLS 连接）。
+即时生效：白名单、`allowed_ports`、`allow_private_network`、`verify_upstream_tls`、请求/空闲超时、重定向策略、`proxy.http2`（仅影响新上游 TLS 连接）、插件启用/停用（`upx plugin enable/disable` 或 `upx reload`）。
 
 需要重启：监听地址/端口、原生 TLS 证书、worker 数、管理 Socket、`max_connections`、连接池参数、流量数据库路径和保留天数、日志级别/格式、`traffic.flush_interval_secs`。
 
@@ -444,6 +469,111 @@ CLI 不直接修改数据库或运行中的配置，所有修改都通过管理�
 - 默认保留 90 天，启动时和每 24 小时清理过期数据。
 
 SSE 的协议归类：请求带 `Accept: text/event-stream` 时计入 `sse`，否则计入 `http`。WebSocket 固定计入 `websocket`。
+
+## 插件与公开状态页
+
+网关内置轻量插件系统：插件代码和静态资源随 `upx` 一起编译（源码在仓库 `plugins/` 目录），`config.toml` 只记录安装/启用状态。启用的插件集合保存在 ArcSwap 中，`upx plugin enable/disable` 对下一个请求立即生效，**不需要重启进程**。
+
+![公开状态页](docs/status-page.png)
+
+### 内置插件
+
+| 插件 ID | 名称 | 公网路径 | 说明 |
+| --- | --- | --- | --- |
+| `status-page` | Public Status Page | `/_upx/status` | 公开只读状态页：实时连接、累计流量、请求速率，以及按目标聚合的历史流量 |
+| `traffic-api` | Public Traffic API | `/_upx/traffic` | CORS 可用的 JSON API：`/live` 与 `/report`，适合脚本或外部监控轮询 |
+
+### 安装、启用与热插拔
+
+```bash
+upx plugin list                       # 查看内置插件与状态
+upx plugin install status-page        # 安装：写入 [plugins].installed，不挂载路由
+upx plugin enable status-page         # 启用：立即挂载 /_upx/status，无需重启
+
+# 打开状态页（以 `upx plugin list` 输出的 PUBLIC URL 为准）
+# http://127.0.0.1:18080/_upx/status
+
+# 可选：启用机器可读 API
+upx plugin install traffic-api
+upx plugin enable traffic-api
+
+upx plugin disable status-page        # 热下线，路由立即消失
+upx plugin uninstall status-page      # 关闭并移出已安装集合
+upx plugin list --format json         # 供脚本消费的完整状态
+```
+
+列表中的状态含义：
+
+- `available`：未安装；
+- `disabled`：已安装、未启用；
+- `enabled`：已启用，正在提供公网路由。
+
+安装/启用状态通过管理接口原子写回 `config.toml`，所以重启后仍然保留；正在处理中的请求会自然结束，新请求立即使用新的插件集合。
+
+### 状态页包含什么
+
+- 网关版本、运行时长、累计上传/下载/请求总数；
+- 实时请求速率曲线（每 3 秒采样，保留最近 3 分钟）；
+- 活跃连接数及 HTTP/SSE/WebSocket 分布；
+- 今日、本月、24 小时、7 天、30 天、全部的历史流量；
+- 按目标域名聚合的请求数、上传、下载、总流量和占比。
+
+页面是完全自包含的单文件 HTML（无 CDN、无外部字体/脚本），直接由网关提供。公开 JSON 接口：
+
+| Method | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/_upx/status` | HTML 状态页 |
+| `GET` | `/_upx/status/api/live` | 实时计数、连接 gauge、启用插件列表 |
+| `GET` | `/_upx/status/api/traffic?period=today&group_by=target&limit=50` | 历史聚合 |
+| `GET` | `/_upx/traffic/live` | 等同 `/live`（需启用 `traffic-api`） |
+| `GET` | `/_upx/traffic/report?period=7d&group_by=target` | 等同历史聚合（需启用 `traffic-api`） |
+
+`traffic.enabled = false` 时状态页仍可使用，但只显示本次运行的实时数据，历史区域会提示未启用持久化。插件的请求本身不计入代理流量统计。
+
+> 公开意味着任何能访问网关的人都能看到目标域名和流量统计。若上游域名属于敏感信息，请在前置反向代理增加 IP ACL / Basic Auth，或不要启用该插件。插件不暴露请求体、响应体、Header 或凭据。
+
+### 插件状态与配置
+
+```toml
+[plugins]
+# 已安装的插件 ID
+installed = ["status-page"]
+# 已启用的插件 ID，必须同时出现在 installed 中
+enabled = ["status-page"]
+```
+
+- `enabled` 不是 `installed` 的子集时，`upx config validate` 和 `upx reload` 都会拒绝；
+- 手工编辑 `config.toml` 后执行 `upx reload`，同样会热更新插件挂载；
+- 插件随二进制发布，不联网下载、不加载动态库；升级 `upx` 后自动获得新版本插件。
+
+### 开发新插件
+
+目录约定：
+
+```text
+plugins/
+└── status-page/
+    ├── plugin.toml   # id / name / version / description / mount
+    └── index.html    # 编译期通过 include_str! 嵌入二进制
+```
+
+```toml
+id = "status-page"          # 小写字母、数字、-、_
+name = "Public Status Page"
+version = "1.0.0"
+description = "Read-only public dashboard..."
+mount = "/_upx/status"      # 公网路径前缀，必须位于 /_upx/ 下
+```
+
+实现步骤：
+
+1. 在 `plugins/<id>/` 放置 `plugin.toml` 与静态资源；
+2. 在 `src/plugins/` 新增模块，实现 `Plugin` trait（`manifest()` + `handle()`），用 `include_str!` 嵌入资源；
+3. 在 `src/plugins/mod.rs` 的 `build_catalog()` 中注册；
+4. 复用 `src/plugins/public.rs` 的 JSON/HTML/query 辅助函数，保持响应头、HEAD 语义和错误格式一致；
+5. 增加集成测试：管理接口安装/启用、公网路径 200、关闭后 404。
+
+插件路由在代理目标解析之前匹配，因此不经过白名单/SSRF 校验，也不进入流量统计。宿主会捕获插件 panic 并返回 500，单个插件故障不会带走整个网关。更多约定见 [`plugins/README.md`](plugins/README.md)。
 
 ## 部署示例（自管后台进程）
 
@@ -553,6 +683,7 @@ shellcheck install.sh scripts/*.sh # 与 CI 的 Lint installers 一致
 - 白名单拒绝、端口限制、SSRF 私网拒绝。
 - 白名单增删持久化与热更新、手工 `reload`。
 - 流量统计、实时指标、关闭时落盘。
+- 插件安装/启用/停用/卸载的完整热插拔流程、公开状态页与 JSON API、HEAD/CORS、`upx reload` 同步插件状态、插件配置校验。
 - 安装脚本：平台/架构识别、SHA256 失败拒绝、原子替换、配置保留、dry-run。
 - 生命周期命令：版本解析、Release URL、checksums 解析、备份列表、路径安全。
 - 后台进程：`upx start` 拉起真实网关、`status` 可见、重复 start 报错、`stop`/`restart` 行为。
@@ -571,6 +702,12 @@ project/
 │   ├── test-install.sh     # 安装脚本端到端测试
 │   └── uninstall.sh        # 独立卸载脚本
 ├── install.sh              # 一键安装入口
+├── docs/
+│   └── status-page.png     # 公开状态页截图
+├── plugins/
+│   ├── README.md           # 插件开发约定
+│   ├── status-page/        # 公开状态页：plugin.toml + index.html
+│   └── traffic-api/        # 公开 JSON 流量 API：plugin.toml
 src/
 ├── main.rs                 # 单二进制入口：serve 与 CLI 分发
 ├── lib.rs
@@ -590,6 +727,11 @@ src/
 │   ├── counter.rs          # 原子计数、活跃 gauge
 │   ├── stream.rs           # 计数 Body / IO、空闲超时
 │   └── storage.rs          # SQLite 聚合
+├── plugins/
+│   ├── mod.rs              # 插件 trait、catalog、ArcSwap 热插拔宿主
+│   ├── public.rs           # 公开响应的 JSON/HTML/query 辅助
+│   ├── status_page.rs      # 公开状态页插件
+│   └── traffic_api.rs      # 公开流量 JSON API 插件
 ├── management/
 │   ├── mod.rs              # 管理 API
 │   └── server.rs           # Unix Socket HTTP 服务
@@ -597,6 +739,7 @@ src/
     ├── client.rs
     ├── daemon.rs           # start / stop / restart 后台进程
     ├── lifecycle.rs        # update / rollback / uninstall
+    ├── plugin.rs           # plugin list / install / enable / disable
     ├── status.rs
     ├── whitelist.rs
     └── traffic.rs
@@ -617,6 +760,8 @@ src/
 - Body 空闲超时作用于响应流；请求上传未额外设置独立空闲计时。
 - 活跃连接数指正在代理的请求/流数量：普通 HTTP 在响应完成后释放，SSE/WS 持续到流结束。
 - `upx traffic --watch` 固定展示今日累计流量，忽略 `--period/--group-by/--target`。
+- 插件在编译期集成，不支持运行时加载第三方 `.so`/`.dylib`；新增插件需要重新构建 `upx`。安装/启用只控制已编译插件的挂载状态。
+- 内置公开状态页和流量 API 按“公开信息”设计，不内置鉴权；敏感部署请在前置代理增加 ACL/认证。
 - 性能目标（30 MB 空闲内存、5000 长连接、P95 ≤ 2 ms）需要在实际 Linux 环境压测，本仓库尚未给出基准数据。
 - Windows 暂不发布：管理面依赖 Unix Domain Socket，尚未实现 Windows 命名管道/TCP 管理通道；在补齐之前不会发布不可管理的 Windows 产物。
 

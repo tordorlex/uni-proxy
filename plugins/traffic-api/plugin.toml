@@ -1,0 +1,5 @@
+id = "traffic-api"
+name = "Public Traffic API"
+version = "1.0.0"
+description = "CORS-enabled JSON API for live metrics and aggregated traffic reports."
+mount = "/_upx/traffic"

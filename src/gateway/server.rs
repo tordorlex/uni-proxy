@@ -24,6 +24,7 @@ use tower::Service;
 use crate::config::{Config, ConfigStore};
 use crate::gateway::{build_http_client, http, UpstreamConnector};
 use crate::management;
+use crate::plugins::PluginHost;
 use crate::security::{SecurityPolicy, SecurityStore};
 use crate::traffic::{Traffic, TrafficCollector, TrafficStore};
 
@@ -99,6 +100,7 @@ pub async fn start(config_path: PathBuf, config: Config) -> Result<RunningGatewa
 
     let config_store = ConfigStore::new(config_path.clone(), config.clone());
     let security = SecurityStore::new(SecurityPolicy::from_config(&config)?);
+    let plugins = PluginHost::new(&config.plugins)?;
     let connector = UpstreamConnector::new(config_store.clone(), security.clone())?;
     let http_client = build_http_client(connector.clone(), &config);
     let tls_acceptor = build_server_tls(&config, &config_path)?;
@@ -108,6 +110,7 @@ pub async fn start(config_path: PathBuf, config: Config) -> Result<RunningGatewa
         config: config_store,
         security,
         traffic: traffic.clone(),
+        plugins,
         connector,
         http_client,
         started_at: Instant::now(),

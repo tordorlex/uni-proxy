@@ -58,6 +58,14 @@ database = "./data/traffic.db"
 flush_interval_secs = 5
 retention_days = 90
 
+# Plugins are compiled into the upx binary; their source lives under plugins/.
+# `upx plugin install <id>` records an id in `installed`; `upx plugin enable
+# <id>` adds it to `enabled` and mounts its public routes without a restart.
+# Run `upx plugin list` to see the available plugins.
+[plugins]
+installed = []
+enabled = []
+
 [logging]
 level = "info"
 format = "text"

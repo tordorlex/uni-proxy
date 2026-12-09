@@ -13,6 +13,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 
 use crate::config::{Config, ConfigStore};
+use crate::plugins::PluginHost;
 use crate::security::{SecurityPolicy, SecurityStore};
 use crate::traffic::{stream::ProxyBody, Traffic};
 
@@ -26,6 +27,7 @@ pub struct AppState {
     pub config: Arc<ConfigStore>,
     pub security: Arc<SecurityStore>,
     pub traffic: Arc<Traffic>,
+    pub plugins: Arc<PluginHost>,
     pub connector: UpstreamConnector,
     pub http_client: HttpClient,
     pub started_at: Instant,
