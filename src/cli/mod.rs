@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 
-use crate::config::{init_config, Config};
+use crate::config::{init_config, Config, InitPaths};
 use client::{resolve_socket, AdminClient};
 
 #[derive(Debug, Parser)]
@@ -21,14 +21,11 @@ use client::{resolve_socket, AdminClient};
     about = "Universal Proxy gateway and management CLI"
 )]
 pub struct Cli {
-    /// Path to config.toml. Defaults to ./config.toml, the per-user config
-    /// directory, then /etc/universal-proxy/config.toml.
+    /// Path to config.toml. Defaults to ./config.toml, then the per-user config
+    /// (~/.config/universal-proxy/config.toml), then /etc/universal-proxy/config.toml.
+    /// `upx init` writes to the path this flag resolves to.
     #[arg(short, long, global = true)]
     pub config: Option<PathBuf>,
-
-    /// Override the management Unix socket path.
-    #[arg(long, global = true)]
-    pub socket: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -70,8 +67,8 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// Destination path (defaults to --config).
-    #[arg(long)]
+    /// Destination path; kept as an alias for the global --config.
+    #[arg(long, hide = true)]
     pub path: Option<PathBuf>,
     /// Overwrite an existing config file.
     #[arg(long)]
@@ -113,29 +110,25 @@ pub enum WhitelistCommand {
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
-    let Cli {
-        config,
-        socket,
-        command,
-    } = cli;
+    let Cli { config, command } = cli;
     let config = resolve_config_path(config);
     match command {
-        Command::Init(args) => init(&config, args),
+        // `upx init` writes to the same path the other commands already
+        // discover, so a second config file can never shadow the new one.
+        Command::Init(args) => {
+            let path = args.path.unwrap_or_else(|| config.clone());
+            init(&path, args.force)
+        }
         Command::Config(args) => match args.command {
             ConfigCommand::Validate => validate(&config),
         },
         Command::Serve => bail!("`upx serve` must be run by the main entry point"),
         Command::Start => {
-            reject_socket(socket.as_deref(), "start")?;
             daemon::start(&config)?;
             Ok(())
         }
-        Command::Stop => {
-            reject_socket(socket.as_deref(), "stop")?;
-            daemon::stop(&config)
-        }
+        Command::Stop => daemon::stop(&config),
         Command::Restart => {
-            reject_socket(socket.as_deref(), "restart")?;
             daemon::restart(&config)?;
             Ok(())
         }
@@ -144,11 +137,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Status => {
-            let client = client(&config, socket.as_deref())?;
+            let client = client(&config)?;
             status::show(&client).await
         }
         Command::Reload => {
-            let client = client(&config, socket.as_deref())?;
+            let client = client(&config)?;
             let response: crate::management::ReloadResponse = client.post_empty("/reload").await?;
             println!(
                 "Configuration reloaded: {} whitelist rules ({}).",
@@ -157,7 +150,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Whitelist(args) => {
-            let client = client(&config, socket.as_deref())?;
+            let client = client(&config)?;
             match args.command {
                 WhitelistCommand::List => whitelist::list(&client).await,
                 WhitelistCommand::Add { target } => whitelist::add(&client, target).await,
@@ -168,26 +161,39 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Traffic(args) => {
-            let client = client(&config, socket.as_deref())?;
+            let client = client(&config)?;
             traffic::run(&client, args).await
         }
         Command::Plugin(args) => {
-            let client = client(&config, socket.as_deref())?;
+            let client = client(&config)?;
             plugin::run(&client, args).await
         }
-        Command::Update(args) => {
-            reject_socket(socket.as_deref(), "update")?;
-            lifecycle::update(&config, args)
-        }
-        Command::Rollback(args) => {
-            reject_socket(socket.as_deref(), "rollback")?;
-            lifecycle::rollback(&config, args)
-        }
+        Command::Update(args) => lifecycle::update(&config, args),
+        Command::Rollback(args) => lifecycle::rollback(&config, args),
         Command::Uninstall(args) => lifecycle::uninstall(&config, args),
     }
 }
 
-/// Resolve the config path for an installed binary as well as a checkout.
+/// Config file used by `upx init` and as the last resort of config discovery.
+pub fn default_config_path() -> PathBuf {
+    if lifecycle::is_root() {
+        return PathBuf::from("/etc/universal-proxy/config.toml");
+    }
+    user_config_path().unwrap_or_else(|| PathBuf::from("/etc/universal-proxy/config.toml"))
+}
+
+fn user_config_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|base| base.join("universal-proxy/config.toml"))
+}
+
+/// Resolve the config file used by a command.
+///
+/// An explicit `--config` always wins. Otherwise the checkout-local
+/// `./config.toml` wins, then the per-user config, then the system-wide one.
+/// Commands therefore never need `--config` after `upx init` or `install.sh`.
 pub fn resolve_config_path(config: Option<PathBuf>) -> PathBuf {
     if let Some(config) = config {
         return config;
@@ -196,11 +202,7 @@ pub fn resolve_config_path(config: Option<PathBuf>) -> PathBuf {
     if local.is_file() {
         return local;
     }
-    let user = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|base| base.join("universal-proxy/config.toml"));
-    if let Some(user) = user {
+    if let Some(user) = user_config_path() {
         if user.is_file() {
             return user;
         }
@@ -209,44 +211,31 @@ pub fn resolve_config_path(config: Option<PathBuf>) -> PathBuf {
     if system.is_file() {
         return system;
     }
-    local
+    default_config_path()
 }
 
-/// Commands that manage the gateway process take the socket from the config
-/// file, so a `--socket` override would silently point at the wrong gateway.
-fn reject_socket(socket: Option<&Path>, command: &str) -> Result<()> {
-    if socket.is_some() {
-        bail!(
-            "`upx {command}` uses the management socket from the config file; \
-             drop --socket and pass --config instead"
-        );
-    }
-    Ok(())
+fn client(config_path: &Path) -> Result<AdminClient> {
+    Ok(AdminClient::new(resolve_socket(config_path)?))
 }
 
-fn client(config_path: &Path, socket: Option<&Path>) -> Result<AdminClient> {
-    Ok(AdminClient::new(resolve_socket(config_path, socket)?))
-}
+fn init(path: &Path, force: bool) -> Result<()> {
+    let data_dir = lifecycle::default_data_dir();
+    let socket = if lifecycle::is_root() {
+        PathBuf::from("/run/universal-proxy/admin.sock")
+    } else {
+        data_dir.join("admin.sock")
+    };
+    let paths = InitPaths {
+        socket,
+        database: data_dir.join("traffic.db"),
+    };
 
-fn init(config_path: &Path, args: InitArgs) -> Result<()> {
-    let path = args.path.as_deref().unwrap_or(config_path);
-    init_config(path, args.force)?;
+    init_config(path, force, &paths)?;
     println!("Created {}", path.display());
+    println!("  management socket: {}", paths.socket.display());
+    println!("  traffic database:  {}", paths.database.display());
     println!();
-    println!("Next steps:");
-    println!("  1. Review security.whitelist.targets and management.socket.");
-    println!(
-        "  2. Run `upx config validate --config {}`.",
-        path.display()
-    );
-    println!(
-        "  3. Start the gateway in the background with `upx start --config {}`,",
-        path.display()
-    );
-    println!(
-        "     or in the foreground with `upx serve --config {}`.",
-        path.display()
-    );
+    println!("Next: upx start");
     Ok(())
 }
 

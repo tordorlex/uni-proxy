@@ -253,8 +253,20 @@ async fn bind_management_socket(path: &Path) -> Result<UnixListener> {
         }
     }
 
-    let listener = UnixListener::bind(path)
-        .with_context(|| format!("failed to bind management socket {}", path.display()))?;
+    let listener = match UnixListener::bind(path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            let hint = if error.kind() == std::io::ErrorKind::InvalidInput {
+                " (Unix socket paths are limited to roughly 100 bytes; move the data directory \
+                 or set a shorter management.socket)"
+            } else {
+                ""
+            };
+            return Err(error).with_context(|| {
+                format!("failed to bind management socket {}{hint}", path.display())
+            });
+        }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

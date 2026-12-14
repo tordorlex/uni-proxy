@@ -118,10 +118,7 @@ impl AdminClient {
     }
 }
 
-pub fn resolve_socket(config_path: &Path, socket: Option<&Path>) -> Result<PathBuf> {
-    if let Some(socket) = socket {
-        return Ok(socket.to_path_buf());
-    }
+pub fn resolve_socket(config_path: &Path) -> Result<PathBuf> {
     let config = Config::load(config_path)?;
     Ok(config.socket_path(config_path))
 }

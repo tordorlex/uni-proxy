@@ -982,7 +982,7 @@ fn default_install_dir() -> PathBuf {
     }
 }
 
-fn default_data_dir() -> PathBuf {
+pub(crate) fn default_data_dir() -> PathBuf {
     if is_root() {
         PathBuf::from(DEFAULT_SYSTEM_DATA_DIR)
     } else {
@@ -1000,7 +1000,7 @@ fn home_dir() -> Option<PathBuf> {
         .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
 }
 
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     #[cfg(unix)]
     {
         Command::new("id")

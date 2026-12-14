@@ -47,8 +47,7 @@ fn main() -> ExitCode {
 fn run_serve(config_path: PathBuf) -> Result<()> {
     if !config_path.exists() {
         bail!(
-            "config file {} does not exist; run `upx init --config {}` first",
-            config_path.display(),
+            "config file {} does not exist; run `upx init` first",
             config_path.display()
         );
     }

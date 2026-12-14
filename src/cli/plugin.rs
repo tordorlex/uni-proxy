@@ -21,12 +21,12 @@ pub enum PluginCommand {
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
-    /// Install a plugin so it can be enabled later.
+    /// Install a plugin without mounting it.
     Install {
         /// Plugin id, for example `status-page`.
         id: String,
     },
-    /// Mount an installed plugin's public routes without a restart.
+    /// Install (if needed) and mount a plugin's public routes, without a restart.
     Enable {
         /// Plugin id, for example `status-page`.
         id: String,
@@ -124,7 +124,7 @@ fn print_list(list: &PluginListResponse) {
         println!("  {} — {}", plugin.id, plugin.description);
     }
     println!();
-    println!("Install: upx plugin install <id>    Enable: upx plugin enable <id>");
+    println!("Enable: upx plugin enable <id>    Disable: upx plugin disable <id>");
     if list.enabled > 0 {
         println!("Public base URL: {}", list.public_base_url);
     }

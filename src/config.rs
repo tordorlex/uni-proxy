@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
+use toml_edit::DocumentMut;
 
 use crate::security::whitelist::Whitelist;
 
@@ -448,12 +449,27 @@ impl ConfigStore {
     }
 }
 
+/// Machine-specific paths written into a new config file by `upx init`.
+///
+/// The template ships with system-wide defaults (`/run` for the management
+/// socket and a `./data` database). `upx init` replaces both values so the
+/// generated file points at directories the current user can write, which is
+/// what makes `upx start` work without `sudo`.
+#[derive(Clone, Debug)]
+pub struct InitPaths {
+    pub socket: PathBuf,
+    pub database: PathBuf,
+}
+
 /// Atomically replace a config file in the same directory.
 ///
 /// A temporary file is written and fsynced, then renamed over the target. This
 /// avoids a truncated config if the process dies mid-write.
 pub fn save_atomic(path: &Path, config: &Config) -> Result<()> {
-    let text = config.to_toml()?;
+    write_atomic(path, &config.to_toml()?)
+}
+
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -512,44 +528,65 @@ pub fn save_atomic(path: &Path, config: &Config) -> Result<()> {
     result
 }
 
-/// Initialize a config file and its data directory.
-pub fn init_config(path: &Path, force: bool) -> Result<()> {
+/// Initialize a config file and the directories it references.
+///
+/// The template's comments are preserved, so the generated file stays
+/// self-documenting.
+pub fn init_config(path: &Path, force: bool, init: &InitPaths) -> Result<()> {
     if path.exists() && !force {
         bail!(
             "{} already exists; pass --force to overwrite it",
             path.display()
         );
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
+
+    let text = render_config_template(init)?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
     }
 
-    let config = Config::parse(CONFIG_TEMPLATE).context("embedded config template is invalid")?;
     if force && path.exists() {
-        save_atomic(path, &config)?;
+        write_atomic(path, &text)?;
     } else {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
             .with_context(|| format!("failed to create {}", path.display()))?;
-        file.write_all(CONFIG_TEMPLATE.as_bytes())
+        file.write_all(text.as_bytes())
             .with_context(|| format!("failed to write {}", path.display()))?;
         file.sync_all()?;
     }
 
-    let database = config.database_path(path);
-    if let Some(parent) = database
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
+    for directory in [init.database.parent(), init.socket.parent()]
+        .into_iter()
+        .flatten()
+        .filter(|directory| !directory.as_os_str().is_empty())
     {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create data directory {}", parent.display()))?;
+        fs::create_dir_all(directory)
+            .with_context(|| format!("failed to create {}", directory.display()))?;
     }
     Ok(())
+}
+
+fn render_config_template(init: &InitPaths) -> Result<String> {
+    let mut document: DocumentMut = CONFIG_TEMPLATE
+        .parse()
+        .context("embedded config template is invalid")?;
+    document["management"]["socket"] = toml_edit::value(path_text(&init.socket)?);
+    document["traffic"]["database"] = toml_edit::value(path_text(&init.database)?);
+    let text = document.to_string();
+    Config::parse(&text).context("generated configuration is invalid")?;
+    Ok(text)
+}
+
+fn path_text(path: &Path) -> Result<&str> {
+    path.to_str()
+        .with_context(|| format!("path {} is not valid UTF-8", path.display()))
 }
 
 #[cfg(test)]
@@ -570,6 +607,30 @@ mod tests {
         let text = config.to_toml().unwrap();
         let parsed = Config::parse(&text).unwrap();
         assert_eq!(parsed.to_toml().unwrap(), text);
+    }
+
+    #[test]
+    fn init_rewrites_machine_paths_and_keeps_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let init = InitPaths {
+            socket: dir.path().join("data/admin.sock"),
+            database: dir.path().join("data/traffic.db"),
+        };
+
+        init_config(&path, false, &init).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.management.socket, init.socket);
+        assert_eq!(config.traffic.database, init.database);
+        assert!(dir.path().join("data").is_dir());
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(
+            raw.contains("# Universal Proxy configuration."),
+            "generated config must keep the template comments"
+        );
+        assert!(init_config(&path, false, &init).is_err());
+        init_config(&path, true, &init).unwrap();
     }
 
     #[test]

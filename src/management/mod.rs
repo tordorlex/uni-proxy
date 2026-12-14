@@ -435,16 +435,6 @@ async fn enable_plugin(
     let id = plugin_id(change)?;
     ensure_known_plugin(&state, &id)?;
     let response = mutate_plugins(&state, |config| {
-        if !config
-            .plugins
-            .installed
-            .iter()
-            .any(|existing| existing == &id)
-        {
-            return Err(ApiError::conflict(format!(
-                "plugin {id} is not installed; run `upx plugin install {id}` first"
-            )));
-        }
         if config
             .plugins
             .enabled
@@ -454,6 +444,15 @@ async fn enable_plugin(
             return Err(ApiError::conflict(format!(
                 "plugin {id} is already enabled"
             )));
+        }
+        // Enabling installs the plugin when needed, so one command is enough.
+        if !config
+            .plugins
+            .installed
+            .iter()
+            .any(|existing| existing == &id)
+        {
+            config.plugins.installed.push(id.clone());
         }
         config.plugins.enabled.push(id.clone());
         Ok(())

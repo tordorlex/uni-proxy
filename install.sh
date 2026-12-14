@@ -470,6 +470,17 @@ if ! [ -f "$LEGACY_UNIT" ] \
     warn "a gateway is already running; run \"${TARGET} restart --config ${CONFIG_DIR}/config.toml\" to load v${NEW_VERSION}"
 fi
 
+# The CLI discovers the default config location on its own, so the hints only
+# need --config when the user installed somewhere else.
+DEFAULT_CONFIG_DIR="/etc/universal-proxy"
+if [ "$IS_ROOT" -eq 0 ]; then
+    DEFAULT_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/universal-proxy"
+fi
+CONFIG_HINT=""
+if [ "$CONFIG_DIR" != "$DEFAULT_CONFIG_DIR" ]; then
+    CONFIG_HINT=" --config ${CONFIG_DIR}/config.toml"
+fi
+
 ok "upx v${NEW_VERSION} installed"
 printf '\n'
 printf '  Binary:  %s\n' "$TARGET"
@@ -478,9 +489,9 @@ printf '  Data:    %s\n' "$DATA_DIR"
 if [ "$CONFIG_CREATED" -eq 0 ]; then
     printf '  Config file was kept; review it before starting the gateway.\n'
 fi
-printf '\n  Start:  %s start --config %s/config.toml\n' "$TARGET" "$CONFIG_DIR"
-printf '  Status: %s status --config %s/config.toml\n' "$TARGET" "$CONFIG_DIR"
-printf '  Stop:   %s stop --config %s/config.toml\n' "$TARGET" "$CONFIG_DIR"
+printf '\n  Start:  %s start%s\n' "$TARGET" "$CONFIG_HINT"
+printf '  Status: %s status%s\n' "$TARGET" "$CONFIG_HINT"
+printf '  Stop:   %s stop%s\n' "$TARGET" "$CONFIG_HINT"
 if [ "$IS_ROOT" -eq 1 ]; then
     printf '\n  Note: run "upx start" as the account that should own the gateway process.\n'
 fi

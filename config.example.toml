@@ -16,6 +16,8 @@ workers = 2
 # key = "/etc/universal-proxy/privkey.pem"
 
 [management]
+# Management socket. `upx init` writes a path the current user can create:
+# <data-dir>/admin.sock for regular users, /run/universal-proxy/admin.sock for root.
 socket = "/run/universal-proxy/admin.sock"
 
 [proxy]
