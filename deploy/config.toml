@@ -51,7 +51,11 @@ sse_idle_secs = 300
 websocket_idle_secs = 3600
 
 [connection_pool]
-max_idle_per_host = 32
+# Per-host idle upstream connection limit.
+# 0 = automatic: derived from machine memory and proxy.max_connections.
+# A positive value forces a fixed limit; keep it at least as large as the
+# expected peak concurrent upstream connections for a host.
+max_idle_per_host = 0
 idle_timeout_secs = 90
 max_upstream_hosts = 1024
 

@@ -259,6 +259,15 @@ fn validate(config_path: &Path) -> Result<()> {
         "  management socket: {}",
         config.socket_path(config_path).display()
     );
+    println!(
+        "  connection pool max idle per host: {} ({})",
+        config.effective_max_idle_per_host(),
+        if config.connection_pool.max_idle_per_host == crate::config::AUTO_IDLE_PER_HOST {
+            "auto"
+        } else {
+            "fixed"
+        }
+    );
     Ok(())
 }
 

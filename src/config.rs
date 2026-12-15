@@ -164,9 +164,17 @@ impl Default for TimeoutConfig {
     }
 }
 
+/// Setting `connection_pool.max_idle_per_host` to this value enables automatic
+/// sizing based on machine memory and `proxy.max_connections`.
+pub const AUTO_IDLE_PER_HOST: usize = 0;
+const AUTO_IDLE_FLOOR: usize = 256;
+const AUTO_IDLE_MEMORY_DIVISOR: u64 = 8;
+const AUTO_IDLE_BYTES_PER_CONNECTION: u64 = 64 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionPoolConfig {
+    /// Maximum idle upstream connections per host. `0` selects automatic sizing.
     pub max_idle_per_host: usize,
     pub idle_timeout_secs: u64,
     pub max_upstream_hosts: usize,
@@ -175,10 +183,88 @@ pub struct ConnectionPoolConfig {
 impl Default for ConnectionPoolConfig {
     fn default() -> Self {
         Self {
-            max_idle_per_host: 32,
+            max_idle_per_host: AUTO_IDLE_PER_HOST,
             idle_timeout_secs: 90,
             max_upstream_hosts: 1024,
         }
+    }
+}
+
+/// Compute the automatic per-host idle connection ceiling.
+///
+/// The budget is 1/8 of the machine's (or Linux cgroup's) memory, assuming a
+/// conservative 64 KiB per retained connection. The result has a floor of 256
+/// connections (or `proxy.max_connections` when that is lower) and is never
+/// above `proxy.max_connections`. This is a ceiling, not a target: hyper-util
+/// only opens connections on demand, so the live pool still follows the actual
+/// concurrency, and idle connections are reclaimed by `idle_timeout_secs`.
+pub fn auto_max_idle_per_host(memory_bytes: Option<u64>, max_connections: usize) -> usize {
+    let memory_cap = memory_bytes
+        .map(|bytes| bytes / AUTO_IDLE_MEMORY_DIVISOR / AUTO_IDLE_BYTES_PER_CONNECTION)
+        .unwrap_or(AUTO_IDLE_FLOOR as u64);
+    let cap = usize::try_from(memory_cap)
+        .unwrap_or(usize::MAX)
+        .max(AUTO_IDLE_FLOOR);
+    cap.min(max_connections.max(1))
+}
+
+#[cfg(unix)]
+fn physical_memory_bytes() -> Option<u64> {
+    // SAFETY: sysconf only reads process/system limits; no pointers are
+    // involved. Negative results mean the value is unavailable.
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if pages <= 0 || page_size <= 0 {
+        return None;
+    }
+    u64::try_from(pages)
+        .ok()?
+        .checked_mul(u64::try_from(page_size).ok()?)
+}
+
+#[cfg(not(unix))]
+fn physical_memory_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_memory_limit_bytes() -> Option<u64> {
+    for path in [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ] {
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        let value = raw.trim();
+        if value == "max" {
+            continue;
+        }
+        let Ok(bytes) = value.parse::<u64>() else {
+            continue;
+        };
+        // cgroup v1 reports a sentinel value close to u64::MAX when unlimited.
+        if bytes > 0 && bytes < (1u64 << 62) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn machine_memory_limit_bytes() -> Option<u64> {
+    let physical = physical_memory_bytes();
+    #[cfg(target_os = "linux")]
+    {
+        match (physical, cgroup_memory_limit_bytes()) {
+            (Some(physical), Some(cgroup)) => Some(physical.min(cgroup)),
+            (Some(physical), None) => Some(physical),
+            (None, Some(cgroup)) => Some(cgroup),
+            (None, None) => None,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        physical
     }
 }
 
@@ -255,6 +341,15 @@ impl Config {
         Ok(config)
     }
 
+    /// Effective per-host idle connection limit, resolving automatic sizing.
+    pub fn effective_max_idle_per_host(&self) -> usize {
+        if self.connection_pool.max_idle_per_host > AUTO_IDLE_PER_HOST {
+            self.connection_pool.max_idle_per_host
+        } else {
+            auto_max_idle_per_host(machine_memory_limit_bytes(), self.proxy.max_connections)
+        }
+    }
+
     pub fn to_toml(&self) -> Result<String> {
         let mut text = toml::to_string_pretty(self).context("failed to serialize configuration")?;
         if !text.ends_with('\n') {
@@ -317,9 +412,6 @@ impl Config {
             bail!("timeouts.websocket_idle_secs must be greater than zero");
         }
 
-        if self.connection_pool.max_idle_per_host == 0 {
-            bail!("connection_pool.max_idle_per_host must be greater than zero");
-        }
         if self.connection_pool.idle_timeout_secs == 0 {
             bail!("connection_pool.idle_timeout_secs must be greater than zero");
         }
@@ -599,6 +691,41 @@ mod tests {
         assert_eq!(config.server.port, 18080);
         assert_eq!(config.security.whitelist.targets.len(), 4);
         assert_eq!(config.traffic.database, PathBuf::from("./data/traffic.db"));
+        assert_eq!(config.connection_pool.max_idle_per_host, AUTO_IDLE_PER_HOST);
+    }
+
+    #[test]
+    fn auto_idle_limit_scales_with_memory_and_connection_cap() {
+        // 1 GiB budget: (1 GiB / 8) / 64 KiB = 2048 idle connections.
+        assert_eq!(
+            auto_max_idle_per_host(Some(1024 * 1024 * 1024), 10_000),
+            2048
+        );
+        assert_eq!(auto_max_idle_per_host(Some(1024 * 1024 * 1024), 100), 100);
+        assert_eq!(auto_max_idle_per_host(None, 10_000), AUTO_IDLE_FLOOR);
+        assert_eq!(
+            auto_max_idle_per_host(Some(128 * 1024 * 1024), 10_000),
+            AUTO_IDLE_FLOOR
+        );
+        assert_eq!(
+            auto_max_idle_per_host(Some(32 * 1024 * 1024 * 1024), 10_000),
+            10_000
+        );
+    }
+
+    #[test]
+    fn default_connection_pool_uses_auto_idle_limit() {
+        assert_eq!(
+            ConnectionPoolConfig::default().max_idle_per_host,
+            AUTO_IDLE_PER_HOST
+        );
+        assert_eq!(
+            Config::default().connection_pool.max_idle_per_host,
+            AUTO_IDLE_PER_HOST
+        );
+        let mut config = Config::default();
+        config.connection_pool.max_idle_per_host = 32;
+        assert_eq!(config.effective_max_idle_per_host(), 32);
     }
 
     #[test]

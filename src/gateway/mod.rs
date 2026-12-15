@@ -53,7 +53,7 @@ pub fn build_http_client(connector: UpstreamConnector, config: &Config) -> HttpC
         .pool_idle_timeout(std::time::Duration::from_secs(
             config.connection_pool.idle_timeout_secs,
         ))
-        .pool_max_idle_per_host(config.connection_pool.max_idle_per_host)
+        .pool_max_idle_per_host(config.effective_max_idle_per_host())
         .retry_canceled_requests(false)
         .set_host(false);
     // hyper-util's legacy pool has no global host cap; max_upstream_hosts is

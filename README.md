@@ -338,7 +338,7 @@ targets = [
 | `timeouts.body_idle_secs` | `120` | 普通响应 Body 帧间空闲超时 |
 | `timeouts.sse_idle_secs` | `300` | SSE 响应帧间空闲超时 |
 | `timeouts.websocket_idle_secs` | `3600` | WS 双向空闲超时 |
-| `connection_pool.max_idle_per_host` | `32` | 每个上游主机的空闲连接数 |
+| `connection_pool.max_idle_per_host` | `0`（自动） | 每个上游主机的空闲连接上限；`0` 按机器内存和 `proxy.max_connections` 自动推导，正数为固定上限 |
 | `connection_pool.idle_timeout_secs` | `90` | 空闲连接回收时间 |
 | `connection_pool.max_upstream_hosts` | `1024` | 兼容字段；hyper-util 连接池暂不强制该全局上限 |
 | `traffic.enabled` | `true` | 是否持久化流量 |
@@ -349,6 +349,8 @@ targets = [
 | `plugins.enabled` | `[]` | 已启用的插件 ID，必须同时出现在 `installed` 中；启用后立即挂载公网路由 |
 | `logging.level` | `info` | `trace/debug/info/warn/error/off`；可被 `RUST_LOG` 覆盖 |
 | `logging.format` | `text` | `text` 或 `json` |
+
+`connection_pool.max_idle_per_host` 限制的是**空闲**连接数，不是活跃连接数。默认值 `0` 表示自动模式：按机器物理内存（Linux 上同时考虑 cgroup 内存限额）的 1/8、保守的 64 KiB/连接估算，并受 `proxy.max_connections` 限制；1 GiB 主机上通常得到 2048。它只是上限，实际保留数量仍由访问量决定，空闲连接会按 `idle_timeout_secs` 回收，因此不需要在运行中反复重建连接池。显式设置正整数时使用固定上限；如果固定值小于单上游主机的峰值并发，超出的已归还连接会被关闭，下一次请求再重新建连，在大量并发和 QPS 下会放大 TCP 握手、TIME_WAIT 和本地临时端口消耗。已有 `config.toml` 中显式写的 32/256 仍会被当成固定值，需要改为 0 才会启用自动模式；`connection_pool` 参数需要重启网关才能生效。`upx config validate` 会打印当前解析出的连接池上限以及它是 `auto` 还是 `fixed`。自动上限按单个上游主机计算；如果长期同时访问大量不同上游主机，空闲连接总量会按主机数叠加，可结合内存与 fd 限额调整 `idle_timeout_secs` 或使用固定上限。
 
 相对路径（`traffic.database`、`management.socket`、TLS 证书）都相对于 **配置文件所在目录** 解析。
 
@@ -697,6 +699,16 @@ shellcheck install.sh scripts/*.sh # 与 CI 的 Lint installers 一致
 ./scripts/test-install.sh          # 安装脚本端到端测试（本地 HTTP 分发源）
 ```
 
+本地稳定性（浸泡）测试自带上游，不依赖外网：
+
+```bash
+cargo build --release
+node stress/soak.mjs --duration 300
+# 报告：stress/results/soak-<时间戳>/report.md
+```
+
+它会混合 HTTP keep-alive、连接 churn、HTTP/2 h2c、SSE 和 WebSocket 流量，周期采样 RSS/fd/CPU/活跃连接，并在负载期间热重载配置。它用于发现长时间运行下的失败和泄漏，也可用于单机容量粗测，但不是正式性能基准。完整参数和判定规则见 [stress/README.md](stress/README.md)，1 核 1 GB Linux 主机的容量估算见 [stress/capacity-1c1g.md](stress/capacity-1c1g.md)。
+
 集成测试覆盖：
 
 - HTTP Method/Path/Query/编码/Header/Body 透传、Host 重写、逐跳 Header 清理。
@@ -728,6 +740,11 @@ project/
 │   ├── package-release.sh  # 生成固定名称的发布压缩包
 │   ├── test-install.sh     # 安装脚本端到端测试
 │   └── uninstall.sh        # 独立卸载脚本
+├── stress/
+│   ├── soak.mjs            # 本地稳定性测试（自带 HTTP/SSE/WS 上游）
+│   ├── proc_metrics.py     # macOS 进程 RSS/fd/CPU 采样辅助
+│   ├── capacity-1c1g.md    # 1 核 1 GB 主机容量估算
+│   └── README.md           # 稳定性测试说明
 ├── install.sh              # 一键安装入口
 ├── docs/
 │   └── status-page.png     # 公开状态页截图

@@ -102,6 +102,19 @@ pub async fn start(config_path: PathBuf, config: Config) -> Result<RunningGatewa
     let security = SecurityStore::new(SecurityPolicy::from_config(&config)?);
     let plugins = PluginHost::new(&config.plugins)?;
     let connector = UpstreamConnector::new(config_store.clone(), security.clone())?;
+    let effective_max_idle_per_host = config.effective_max_idle_per_host();
+    if config.connection_pool.max_idle_per_host == crate::config::AUTO_IDLE_PER_HOST {
+        tracing::info!(
+            max_idle_per_host = effective_max_idle_per_host,
+            max_connections = config.proxy.max_connections,
+            "connection pool idle limit is automatic"
+        );
+    } else {
+        tracing::debug!(
+            max_idle_per_host = effective_max_idle_per_host,
+            "connection pool idle limit is fixed"
+        );
+    }
     let http_client = build_http_client(connector.clone(), &config);
     let tls_acceptor = build_server_tls(&config, &config_path)?;
 

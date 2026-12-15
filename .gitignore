@@ -7,3 +7,6 @@
 *.db-wal
 .DS_Store
 /dist/
+
+# Local stress-test output (contains machine-specific logs/reports)
+stress/results/
